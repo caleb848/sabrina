@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Sabrina command-line tool. Usage: ./sabrina <command>   (./sabrina -h for the list)
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -x "$DIR/.venv/bin/python" ]; then
+  echo "Setting up the Python environment (first run)..."
+  uv venv --python 3.13 "$DIR/.venv" >/dev/null
+  uv pip install --python "$DIR/.venv/bin/python" -r "$DIR/requirements.txt"
+fi
+cd "$DIR"
+exec "$DIR/.venv/bin/python" -I "$DIR/tools/sabrina.py" "$@"

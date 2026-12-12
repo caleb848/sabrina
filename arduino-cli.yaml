@@ -1,0 +1,10 @@
+# Project-local arduino-cli config. Toolchain/cores are shared with Arduino IDE
+# (~/Library/Arduino15); libraries are pinned inside this project only.
+directories:
+  data: /Users/caleba/Library/Arduino15
+  downloads: /Users/caleba/Library/Arduino15/staging
+  user: /Users/caleba/Projects/Sabrina
+board_manager:
+  additional_urls: []
+build_cache:
+  path: /Users/caleba/Projects/Sabrina/.build-cache

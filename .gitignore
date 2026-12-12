@@ -1,0 +1,46 @@
+# Private profile and credentials
+SABRINA_USER_PROFILE.md
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*token*
+*secret*
+
+# Sensitive local app state and logs
+private/
+logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+node_modules/
+.venv/
+__pycache__/
+.DS_Store
+
+# Compiled firmware, temporary builds, backups
+build/
+dist/
+.pio/
+firmware_backups/
+*.bin
+*.elf
+
+# User-provided personal image should not go public by default
+references/user_ui_reference.png
+
+# Generated on every build
+firmware/sabrina/src/app/build_info.h
+screenshots/
+.build-cache/
+backups/
+
+# Vendored LVGL/ArduinoJson (157 MB): restore from Waveshare's demo package, see README
+libraries/
+
+# Voice design candidates and model output
+voices/candidates/
+.DS_Store
+voices/clone_test.wav

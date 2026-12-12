@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "companion/dashboard.html"
+        ],
+        "createdAt": "2026-12-12T04:46:23.933Z",
+        "reason": "Product spec (SABRINA_PRODUCT_SPEC.md, user-supplied) calls for a glowing teal/lilac accent; the only glow is the small orb brand mark that mirrors the device character"
+      }
+    ]
+  }
+}

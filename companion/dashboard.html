@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sabrina Companion</title>
+<style>
+  :root {
+    --bg: #090D13; --surface: #121923; --raised: #18212d; --line: #1E2733; --text: #F5F7FA; --muted: #8792A2;
+    --dim: #4a5566; --accent: #39D7CF; --accent2: #A69BFF; --ok: #5EE0A8; --warn: #FFC56B; --danger: #FF6B7A;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 18px 24px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: rgba(9,13,19,.92); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); z-index: 2; }
+  .orb { width: 34px; height: 34px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, var(--accent) 0%, #0f3f44 70%); box-shadow: 0 0 18px rgba(57,215,207,.45), inset -4px -6px 10px rgba(166,155,255,.35); }
+  h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .pill { padding: 4px 10px; border-radius: 99px; font-size: 12px; font-weight: 600; background: var(--raised); color: var(--muted); }
+  .pill.linked { color: var(--bg); background: var(--ok); }
+  .pill.offline, .pill.connecting { color: var(--bg); background: var(--warn); }
+  .pill.paused, .pill.not-paired { color: var(--bg); background: var(--danger); }
+  .spacer { flex: 1; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--raised); color: var(--text); padding: 7px 12px; border-radius: 8px; cursor: pointer; }
+  button:hover { border-color: var(--dim); }
+  button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
+  button.danger { background: var(--danger); color: var(--bg); border-color: var(--danger); font-weight: 700; }
+  button.ghost { background: transparent; }
+  button:disabled { opacity: .4; cursor: default; }
+  main { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(360px, 1.3fr) minmax(280px, .9fr); gap: 18px; padding: 20px 24px 40px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 18px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  input[type=text], textarea, select { width: 100%; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; }
+  textarea { resize: vertical; min-height: 60px; }
+  .kv { display: grid; grid-template-columns: 110px 1fr; gap: 4px 10px; font-size: 13px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .kv.dimmed div:nth-child(even) { color: var(--muted); }
+  .stale { color: var(--warn); font-size: 13px; margin-bottom: 10px; }
+  .approval { border: 1px solid var(--warn); border-radius: 10px; padding: 12px; margin-bottom: 10px; background: rgba(255,197,107,.06); }
+  .approval .k { color: var(--warn); font-size: 12px; }
+  .approval .t { font-weight: 600; margin: 2px 0 6px; }
+  .approval .d { color: var(--muted); font-size: 13px; white-space: pre-wrap; word-break: break-word; margin-bottom: 10px; }
+  .sess { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; cursor: pointer; }
+  .sess.sel { border-color: var(--accent); }
+  .state { font-size: 12px; font-weight: 600; }
+  .s-running { color: var(--accent); } .s-awaiting_approval { color: var(--warn); } .s-idle { color: var(--muted); }
+  .s-stopped { color: var(--muted); } .s-error { color: var(--danger); } .s-starting { color: var(--accent2); }
+  .log { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px; height: 340px; overflow: auto; font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
+  .log .prompt { color: var(--accent2); } .log .tool { color: var(--accent); } .log .result { color: var(--ok); } .log .text { color: var(--text); }
+  .log div { margin-bottom: 6px; white-space: pre-wrap; word-break: break-word; }
+  .toggle { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); gap: 12px; }
+  .toggle:last-child { border-bottom: 0; }
+  .toggle small { display: block; color: var(--muted); font-size: 12px; }
+  .audit { font: 12px/1.45 ui-monospace, Menlo, monospace; max-height: 300px; overflow: auto; color: var(--muted); }
+  .audit b { color: var(--text); font-weight: 500; }
+  .card-item { padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .card-item:last-child { border-bottom: 0; }
+  .price { color: var(--accent); font-weight: 600; }
+  a { color: var(--accent); }
+  .note { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .heard { color: var(--accent2); font-style: italic; margin-top: 10px; min-height: 1.4em; }
+  .empty { color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="orb" aria-hidden="true"></div>
+  <div><h1>Sabrina</h1><div class="sub" id="devline">Starting...</div></div>
+  <span class="pill" id="linkpill">...</span>
+  <div class="spacer"></div>
+  <button class="danger" id="kill" title="Interrupt every managed Claude session, deny pending approvals, disconnect the device">Emergency stop</button>
+  <button class="primary" id="resume" style="display:none">Resume Sabrina</button>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>Ask Sabrina</h2>
+      <form id="askform" class="row"><input type="text" id="ask" placeholder="e.g. find Nike sneakers in Canada under $100" autocomplete="off"><button class="primary">Send</button></form>
+      <div class="heard" id="heard"></div>
+      <div class="note">Typed requests take the same path as voice. Hold the knob's screen to talk.</div>
+    </section>
+    <section>
+      <h2>Needs your OK</h2>
+      <div id="approvals"><div class="empty">Nothing waiting.</div></div>
+    </section>
+    <section>
+      <h2>Last answer</h2>
+      <div id="card"><div class="empty">No answers yet.</div></div>
+    </section>
+  </div>
+  <div>
+    <section>
+      <h2>Claude Code sessions (managed by Sabrina)</h2>
+      <div id="sessions"><div class="empty">None yet.</div></div>
+      <form id="newsess" class="row" style="margin-top:10px"><input type="text" id="newprompt" placeholder="New session prompt (optional)"><button>Start</button></form>
+      <div class="note">Only sessions started here are managed and can be stopped. Your own Terminal / VS Code sessions are never touched.</div>
+    </section>
+    <section>
+      <h2 id="logtitle">Session log</h2>
+      <div class="row" style="margin-bottom:8px"><input type="text" id="sessprompt" placeholder="Send a prompt to the selected session"><button id="sendprompt">Send</button><button id="interrupt">Stop</button></div>
+      <div class="log" id="log"><div class="empty">Select a session.</div></div>
+    </section>
+  </div>
+  <div>
+    <section>
+      <h2>Device</h2>
+      <div id="device"></div>
+    </section>
+    <section>
+      <h2>Permissions</h2>
+      <div id="perms"></div>
+      <div class="note">What leaves this Mac: web answers send your question (and, if on, the short profile summary) to Anthropic's Claude with web search. Voice is transcribed locally and never stored.</div>
+    </section>
+    <section>
+      <h2>Audit log</h2>
+      <div class="audit" id="audit"></div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let S = { sessions: [], approvals: [], perms: {}, device: {}, link: {}, audit: [] };
+let selected = null;
+
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+async function refresh() { S = await api("GET", "/api/state"); renderAll(); }
+
+function renderHeader() {
+  const st = S.locked ? "paused" : (S.link.state || "offline");
+  const pill = $("linkpill");
+  pill.className = "pill " + st.replace(" ", "-");
+  pill.textContent = { linked: "Linked (encrypted)", offline: "Device offline", connecting: "Connecting", "not paired": "Not paired", paused: "Paused" }[st] || st;
+  const d = S.device || {};
+  $("devline").textContent = S.link.state === "linked"
+    ? `Encrypted link to ${S.link.host} · firmware ${d.fw || "?"} · ${d.wifi?.ssid || ""} ${d.wifi?.rssi ?? ""} dBm`
+    : (S.link.error || (S.link.paired ? "Looking for Sabrina on Wi-Fi..." : "Not paired: run ./sabrina setup"));
+  $("kill").style.display = S.locked ? "none" : "";
+  $("resume").style.display = S.locked ? "" : "none";
+}
+
+function ago(sec) { return sec < 90 ? `${Math.round(sec)} s` : sec < 5400 ? `${Math.round(sec / 60)} min` : `${Math.round(sec / 3600)} h`; }
+function renderDevice() {
+  const d = S.device || {}, w = d.wifi || {}, m = d.mac || {}, hw = d.hardware || {}, c = d.config || {};
+  const linked = S.link.state === "linked", have = !!S.device_seen;
+  const age = have ? (S.now - S.device_seen) : null;
+  let banner = "";
+  if (!have) banner = `<div class="stale">No data from Sabrina yet this session. ${esc(S.link.error || "Waiting for her on Wi-Fi.")}</div>`;
+  else if (!linked) banner = `<div class="stale">Not linked. Values below are from ${ago(age)} ago.</div>`;
+  const wifi = w.configured === undefined ? "" : w.connected ? `${w.ssid} (${w.rssi} dBm)` : (w.configured ? "configured, not connected" : "not set up");
+  const rows = have ? [["Screen", d.ui?.screen], ["Theme", c.theme], ["Brightness", c.brightness != null ? c.brightness + "%" : ""],
+    ["Wi-Fi", wifi], ["IP", w.ip], ["Paired with", m.name], ["Firmware", d.fw ? `${d.fw} (built ${d.built})` : ""],
+    ["Uptime", d.uptime_s != null ? ago(d.uptime_s) : ""], ["Memory", d.heap_kb != null ? `${d.heap_kb} KB free` : ""],
+    ["Supply rail", d.supply_v != null ? d.supply_v + " V" : ""],
+    ["Hardware", hw.touch != null ? `touch ${hw.touch ? "ok" : "-"}, haptics ${hw.haptics ? "ok" : "-"}, mic ${hw.mic ? "ok" : "-"}` : ""],
+    ["Last update", linked ? `${ago(age)} ago` : ""]] : [];
+  rows.push(["Speech", `listen: ${S.speech?.stt || "-"}; voice: ${S.speech?.tts || "-"}`], ["Mac loop lag", `${S.loop_lag_ms ?? "-"} ms`]);
+  $("device").innerHTML = banner + `<div class="kv ${linked ? "" : "dimmed"}">` +
+    rows.map(([k, v]) => `<div>${k}</div><div>${esc(v ?? "") || "<span class=empty>-</span>"}</div>`).join("") + "</div>";
+}
+
+function renderApprovals() {
+  $("approvals").innerHTML = S.approvals.length ? S.approvals.map((a) => `
+    <div class="approval"><div class="k">${esc(a.kicker)}</div><div class="t">${esc(a.title)}</div>
+    <div class="d">${esc(a.detail)}</div><div class="row">
+    <button class="${a.danger ? "danger" : "primary"}" data-appr="${a.id}" data-ok="1">${esc(a.approve)}</button>
+    <button data-appr="${a.id}" data-ok="0">${esc(a.deny)}</button></div></div>`).join("") : `<div class="empty">Nothing waiting.</div>`;
+}
+
+const STATE_LABEL = { running: "Working", awaiting_approval: "Needs your OK", idle: "Idle", stopped: "Stopped", error: "Error", starting: "Starting", closed: "Closed" };
+function renderSessions() {
+  $("sessions").innerHTML = S.sessions.length ? S.sessions.map((s) => `
+    <div class="sess ${s.id === selected ? "sel" : ""}" data-sess="${s.id}">
+      <div class="row"><b>${esc(s.name)}</b><span class="state s-${s.state}">${STATE_LABEL[s.state] || s.state}</span><div class="spacer"></div>
+      <span class="sub">${s.prompts} prompt${s.prompts === 1 ? "" : "s"}${s.cost_usd ? " · $" + s.cost_usd.toFixed(2) : ""}</span></div>
+      <div class="sub">${esc(s.last)}</div></div>`).join("") : `<div class="empty">None yet. Say "start a Claude session" or use the box below.</div>`;
+}
+
+async function renderLog() {
+  if (!selected) return;
+  const s = await api("GET", "/api/sessions/" + selected).catch(() => null);
+  if (!s) return;
+  $("logtitle").textContent = `Session log: ${s.name} (${s.cwd})`;
+  const el = $("log"), atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
+  el.innerHTML = (s.log || []).map((e) => {
+    if (e.kind === "prompt") return `<div class="prompt">&gt; ${esc(e.text)}</div>`;
+    if (e.kind === "tool") return `<div class="tool">• ${esc(e.text)}${e.input?.command ? "\n  $ " + esc(e.input.command) : ""}${e.input?.old_string ? "\n  - " + esc(e.input.old_string).slice(0, 300) + "\n  + " + esc(e.input.new_string || "").slice(0, 300) : ""}</div>`;
+    if (e.kind === "result") return `<div class="result">✓ ${esc(e.text)}</div>`;
+    return `<div class="text">${esc(e.text)}</div>`;
+  }).join("") || `<div class="empty">No activity yet.</div>`;
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+function toggle(key, label, help) {
+  const on = !!S.perms[key];
+  return `<div class="toggle"><div>${label}<small>${help}</small></div><button data-perm="${key}" class="${on ? "primary" : ""}">${on ? "On" : "Off"}</button></div>`;
+}
+function renderPerms() {
+  const p = S.perms, folders = (S.folders || []).map((f) => {
+    const on = (p.open_folders || []).includes(f);
+    return `<div class="toggle"><div>Open ${f}<small>Finder only: no reading, moving or deleting</small></div><button data-folder="${f}" class="${on ? "primary" : ""}">${on ? "On" : "Off"}</button></div>`;
+  }).join("");
+  $("perms").innerHTML = toggle("web_research", "Web answers (Claude + web search)", "Questions go to Anthropic") +
+    toggle("profile_summary", "Personal context", "Adds the short approved profile summary") +
+    toggle("open_result_links", "Open result links", "Tap a result card to open its page") +
+    toggle("claude_sessions", "Claude Code sessions", "Start / prompt / stop managed sessions in ~/Projects/Sabrina") +
+    toggle("spoken_replies", "Spoken replies", "On the Mac's speakers") + folders +
+    `<div class="toggle"><div>Voice</div><select id="voice" style="width:auto">${(S.voices || []).map((v) => `<option ${v === p.voice ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></div>`;
+}
+
+function renderAudit() {
+  $("audit").innerHTML = (S.audit || []).slice().reverse().map((e) => {
+    const { ts, event, ...rest } = e;
+    const detail = Object.entries(rest).map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(" ").slice(0, 220);
+    return `<div>${esc(ts.slice(11))} <b>${esc(event)}</b> ${esc(detail)}</div>`;
+  }).join("");
+}
+
+function renderCard(ev) {
+  const d = ev.data, items = d.items || [];
+  $("card").innerHTML = `<div class="sub">${esc(ev.question)} · checked ${esc(d.checked || "")}</div>` +
+    (items.length ? items.map((it) => `<div class="card-item"><b>${esc(it.title)}</b> <span class="price">${esc(it.price)}</span>
+      <div class="sub">${esc(it.store)} · ${esc(it.availability)}</div>${it.url ? `<a href="${esc(it.url)}" target="_blank" rel="noopener noreferrer">${esc(it.url)}</a>` : ""}</div>`).join("")
+      : `<div style="margin-top:6px">${esc(d.text)}</div>`);
+}
+
+function renderAll() { renderHeader(); renderDevice(); renderApprovals(); renderSessions(); renderPerms(); renderAudit(); renderLog(); }
+
+document.addEventListener("click", async (e) => {
+  const t = e.target.closest("[data-appr],[data-sess],[data-perm],[data-folder]");
+  if (!t) return;
+  try {
+    if (t.dataset.appr) await api("POST", "/api/approval", { id: t.dataset.appr, approve: t.dataset.ok === "1" });
+    else if (t.dataset.sess) { selected = t.dataset.sess; renderSessions(); renderLog(); }
+    else if (t.dataset.perm) await api("POST", "/api/permissions", { [t.dataset.perm]: !S.perms[t.dataset.perm] });
+    else if (t.dataset.folder) {
+      const cur = new Set(S.perms.open_folders || []); cur.has(t.dataset.folder) ? cur.delete(t.dataset.folder) : cur.add(t.dataset.folder);
+      await api("POST", "/api/permissions", { open_folders: [...cur] });
+    }
+    await refresh();
+  } catch (err) { alert(err.message); }
+});
+document.addEventListener("change", async (e) => { if (e.target.id === "voice") { await api("POST", "/api/permissions", { voice: e.target.value }); refresh(); } });
+$("askform").onsubmit = async (e) => { e.preventDefault(); const v = $("ask").value.trim(); if (!v) return; $("ask").value = ""; await api("POST", "/api/ask", { text: v }); };
+$("newsess").onsubmit = async (e) => { e.preventDefault(); try { const s = await api("POST", "/api/sessions", { prompt: $("newprompt").value.trim() }); selected = s.id; $("newprompt").value = ""; refresh(); } catch (err) { alert(err.message); } };
+$("sendprompt").onclick = async () => { if (!selected) return; try { await api("POST", `/api/sessions/${selected}/prompt`, { text: $("sessprompt").value }); $("sessprompt").value = ""; } catch (err) { alert(err.message); } };
+$("interrupt").onclick = async () => { if (selected && confirm("Stop this session? Its history is kept.")) { const r = await api("POST", `/api/sessions/${selected}/interrupt`); alert(r.stopped ? "Stopped." : "Couldn't confirm the stop."); refresh(); } };
+$("kill").onclick = async () => { if (confirm("Emergency stop: interrupt every managed Claude session, deny pending approvals and disconnect Sabrina?")) { await api("POST", "/api/kill"); refresh(); } };
+$("resume").onclick = async () => { await api("POST", "/api/resume"); refresh(); };
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onmessage = (m) => {
+    const ev = JSON.parse(m.data);
+    if (ev.type === "snapshot") { S = ev.state; renderAll(); return; }
+    if (ev.type === "heard") $("heard").textContent = (ev.typed ? "You typed: " : "Heard: ") + "“" + ev.text + "”";
+    if (ev.type === "say") $("heard").textContent += "  →  Sabrina: " + ev.text;
+    if (ev.type === "card") renderCard(ev);
+    if (ev.type === "audit") { S.audit = [...(S.audit || []), ev.entry].slice(-60); renderAudit(); }
+    if (ev.type === "session") { const i = S.sessions.findIndex((s) => s.id === ev.session.id); if (i >= 0) S.sessions[i] = ev.session; else S.sessions.unshift(ev.session); renderSessions(); if (ev.session.id === selected) renderLog(); }
+    if (["link", "device", "approvals", "perms", "locked", "firmware", "speech"].includes(ev.type)) refresh();
+  };
+  ws.onclose = () => { $("linkpill").textContent = "Companion stopped"; $("linkpill").className = "pill paused"; setTimeout(connect, 2000); };
+}
+refresh().then(connect);
+setInterval(() => { if (selected) renderLog(); }, 3000);
+setInterval(refresh, 5000);  // keeps "last update" ages and loop lag current
+</script>
+</body>
+</html>
