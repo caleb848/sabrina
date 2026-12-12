@@ -22,7 +22,7 @@ Legend: **Verified** = tested on the real device or Mac, with evidence. **Implem
 |---|---|
 | Anthropic API key (Keychain), model check, monthly limit, ledger | **Verified**: all three models available; Haiku test call 418 ms. Limit $50 (change: `./sabrina api-limit 200` or the dashboard). |
 | Sonnet at max effort (Caleb's request) | **Verified, but slow**: shopping research about 3 min. Cost cut from $2.04 to $0.42 with fetch caps and caching. `high` is a dashboard setting away. |
-| Mac tools: tabs list/switch/reload/close, play/pause | **Implemented**. Need a one-time macOS Automation prompt. Chrome tab counting was attempted by voice at 01:48; the permission outcome wasn't confirmed. |
+| Mac tools: tabs list/switch/reload/close, play/pause | **Tab listing verified**: by voice at 01:49, `chrome_tabs ok`, so Chrome Automation is already allowed. Switch, reload and close use the same permission and are untested. Play/pause needs Music/Spotify Automation and is untested. |
 | VS Code new terminal | **Implemented, untested**. Needs Accessibility. |
 | Screenshot, create folder | **Implemented, untested**. Approval card first; screenshot needs Screen Recording. |
 | Memory (remember, forget, list, edit on the dashboard) | **Implemented**; dashboard add/remove wired. |
