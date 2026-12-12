@@ -255,12 +255,13 @@ static void handle_json(Session &s, const char *data, size_t n)
 
 // ------------------------------------------------------------------ voice
 
-uint32_t voice_begin()
+uint32_t voice_begin(const char *target)
 {
     if (!s_active || s_voice != VOICE_IDLE) return 0;
     uint32_t id = esp_random() | 1;
     s_voice_id = id;
-    outbox_push("{\"t\":\"voice.start\",\"id\":" + String(id) + ",\"rate\":16000,\"bits\":16,\"channels\":1}");
+    outbox_push("{\"t\":\"voice.start\",\"id\":" + String(id) + ",\"rate\":16000,\"bits\":16,\"channels\":1,\"target\":\"" +
+                String(target) + "\"}");
     if (!mic_start()) {
         outbox_push("{\"t\":\"voice.cancel\",\"id\":" + String(id) + ",\"reason\":\"mic\"}");
         return 0;

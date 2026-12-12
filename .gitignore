@@ -44,3 +44,5 @@ libraries/
 voices/candidates/
 .DS_Store
 voices/clone_test.wav
+voices/compare_*.wav
+voices/cache/

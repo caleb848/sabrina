@@ -20,6 +20,8 @@ from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKCli
 
 from . import audit
 
+TRANSCRIPTS = Path(__file__).resolve().parent.parent / "logs" / "sessions"
+
 STATES = ("starting", "running", "awaiting_approval", "idle", "stopped", "error", "closed")
 
 
@@ -38,11 +40,17 @@ class Managed:
     client: ClaudeSDKClient | None = None
     task: asyncio.Task | None = None
     cost_usd: float = 0.0
+    model: str = ""
+    usage: dict = field(default_factory=dict)       # cumulative tokens from ResultMessage.usage
+    context: dict = field(default_factory=dict)     # from ClaudeSDKClient.get_context_usage()
+    last_error: str = ""
 
     def public(self, with_log=False):
         d = {"id": self.id, "name": self.name, "cwd": self.cwd, "state": self.state, "last": self.last,
              "started": self.started, "updated": self.updated, "prompts": self.prompts,
-             "sdk_session_id": self.sdk_session_id, "cost_usd": round(self.cost_usd, 4)}
+             "sdk_session_id": self.sdk_session_id, "cost_usd": round(self.cost_usd, 4), "model": self.model,
+             "usage": self.usage, "context": self.context, "last_error": self.last_error, "managed": True,
+             "duration_s": round(time.time() - self.started)}
         if with_log:
             d["log"] = self.log[-200:]
         return d
@@ -132,6 +140,8 @@ class SessionManager:
             self._set(s, "error", f"Couldn't start Claude Code: {e}")
             raise
         self._set(s, "idle", "Ready")
+        self._log(s, {"t": time.time(), "kind": "text",
+                      "text": "Session started. Waiting for a prompt from Sabrina or the dashboard."})
         if prompt:
             await self.prompt(s.id, prompt)
         return s
@@ -143,7 +153,7 @@ class SessionManager:
         if s.state in ("closed", "error") or not s.client:
             raise RuntimeError(f"'{s.name}' isn't running")
         s.prompts += 1
-        s.log.append({"t": time.time(), "kind": "prompt", "text": text[:2000]})
+        self._log(s, {"t": time.time(), "kind": "prompt", "text": text[:2000]})
         audit.record("claude.session.prompt", id=s.id, text=text)
         self._set(s, "running", "Thinking...")
         await s.client.query(text)
@@ -153,19 +163,31 @@ class SessionManager:
         try:
             async for msg in s.client.receive_response():
                 if isinstance(msg, AssistantMessage):
+                    s.model = getattr(msg, "model", "") or s.model
                     for b in msg.content:
                         if isinstance(b, ToolUseBlock):
                             what = describe_tool(b.name, b.input or {})
-                            s.log.append({"t": time.time(), "kind": "tool", "tool": b.name, "text": what,
+                            self._log(s, {"t": time.time(), "kind": "tool", "tool": b.name, "text": what,
                                           "input": {k: (str(v)[:600]) for k, v in (b.input or {}).items()}})
                             self._set(s, "running", what)
                         elif isinstance(b, TextBlock) and b.text.strip():
-                            s.log.append({"t": time.time(), "kind": "text", "text": b.text[:4000]})
+                            self._log(s, {"t": time.time(), "kind": "text", "text": b.text[:4000]})
                             first = b.text.strip().splitlines()[0]
                             self._set(s, s.state, first[:90])
                 elif isinstance(msg, ResultMessage):
                     s.sdk_session_id = msg.session_id
                     s.cost_usd += msg.total_cost_usd or 0
+                    for k, v in (msg.usage or {}).items():
+                        if isinstance(v, (int, float)):
+                            s.usage[k] = s.usage.get(k, 0) + v
+                    for mid, mu in (msg.model_usage or {}).items():
+                        s.model = s.model or mid
+                        cw = mu.get("contextWindow") if isinstance(mu, dict) else getattr(mu, "contextWindow", None)
+                        if cw:
+                            s.context["window"] = cw
+                    if msg.is_error:
+                        s.last_error = (msg.result or "")[:200]
+                    await self._refresh_context(s)
                     interrupted = s.state == "stopping" or msg.subtype == "error_during_execution"
                     if interrupted:
                         self._set(s, "stopped", "Stopped. History kept; you can send it a new prompt.")
@@ -174,12 +196,23 @@ class SessionManager:
                     else:
                         summary = (msg.result or "Done").strip().splitlines()[0][:120]
                         self._set(s, "idle", summary)
-                    s.log.append({"t": time.time(), "kind": "result", "subtype": msg.subtype,
+                    self._log(s, {"t": time.time(), "kind": "result", "subtype": msg.subtype,
                                   "text": (msg.result or "")[:4000], "cost_usd": msg.total_cost_usd})
                     audit.record("claude.session.turn_end", id=s.id, subtype=msg.subtype, state=s.state)
         except Exception as e:
             self._set(s, "error", f"Session error: {e}"[:120])
             audit.record("claude.session.error", id=s.id, error=str(e))
+
+    async def _refresh_context(self, s: Managed):
+        try:
+            cu = await asyncio.wait_for(s.client.get_context_usage(), 5)
+            d = cu if isinstance(cu, dict) else getattr(cu, "__dict__", {})
+            tot = d.get("totalTokens") or d.get("total_tokens")
+            mx = d.get("maxTokens") or d.get("max_tokens") or s.context.get("window")
+            if tot is not None:
+                s.context.update({"used": tot, "window": mx, "percent": round(100 * tot / mx, 1) if mx else None})
+        except Exception as e:
+            s.context.setdefault("note", f"unavailable ({type(e).__name__})")
 
     async def interrupt(self, sid: str, timeout: float = 20) -> bool:
         """Gracefully interrupt ONE managed session and confirm it stopped."""
@@ -235,6 +268,33 @@ class SessionManager:
         if ok:
             return PermissionResultAllow()
         return PermissionResultDeny(message="Caleb denied this on the device/dashboard.")
+
+    def transcript_path(self, s: Managed) -> Path:
+        TRANSCRIPTS.mkdir(parents=True, exist_ok=True)
+        slug = re.sub(r"[^a-z0-9]+", "-", s.name.lower()).strip("-")
+        return TRANSCRIPTS / f"{time.strftime('%Y%m%d', time.localtime(s.started))}-{slug}-{s.id}.md"
+
+    def _log(self, s: Managed, e: dict):
+        """Keeps the entry for the dashboard and appends it to the live Markdown transcript (open in VS Code)."""
+        s.log.append(e)
+        path = self.transcript_path(s)
+        new = not path.exists()
+        ts = time.strftime("%H:%M:%S", time.localtime(e.get("t", time.time())))
+        k = e.get("kind")
+        if k == "prompt":
+            line = f"\n### {ts} You asked\n\n{e['text']}\n"
+        elif k == "tool":
+            cmd = e.get("input", {}).get("command")
+            line = f"- `{ts}` **{e['text']}**" + (f"\n  ```\n  {cmd}\n  ```" if cmd else "") + "\n"
+        elif k == "result":
+            line = f"\n**{ts} Turn finished** ({e.get('subtype')})\n\n{e.get('text', '')}\n"
+        else:
+            line = f"\n{e.get('text', '')}\n"
+        with open(path, "a") as f:
+            if new:
+                f.write(f"# Claude Code session: {s.name}\n\nManaged by Sabrina. Project: `{s.cwd}`. Session id `{s.id}`. "
+                        "This file updates live.\n")
+            f.write(line)
 
     def _set(self, s: Managed, state: str, last: str):
         s.state = state

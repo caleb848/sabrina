@@ -138,6 +138,7 @@ void Character::apply_face()
     case Mood::Concerned: tw_ = 13; th_ = 22; a0 = 75; a1 = 105; break;
     case Mood::Sleepy: tw_ = 16; th_ = 4; ty_ = 4; a0 = 70; a1 = 110; break;
     case Mood::Error: tw_ = 12; th_ = 17; mw = 26; my = 31; a0 = 225; a1 = 315; break;
+    case Mood::Speaking: tw_ = 13; th_ = 22; mw = 14; my = 16; a0 = 0; a1 = 360; break;
     }
     lv_obj_set_size(mouth_, mw, mw);
     lv_obj_set_pos(mouth_, ORB / 2 - mw / 2, ORB / 2 + my - mw / 2);
@@ -214,8 +215,21 @@ void Character::tick(uint32_t now, bool reduce_motion)
         lv_obj_set_pos(eye_[i], ex - w / 2, ey - h / 2);
     }
 
+    // Speaking: the mouth opens and closes in a talking rhythm.
+    if (mood_ == Mood::Speaking) {
+        float v = fabsf(sinf(t * 9.0f)) * 0.6f + fabsf(sinf(t * 5.3f + 1.0f)) * 0.4f;
+        int mh = reduce_motion ? 12 : 8 + (int)lrintf(v * 9);
+        if (mh != last_mouth_) {
+            last_mouth_ = mh;
+            lv_obj_set_size(mouth_, 14, mh);
+            lv_obj_set_pos(mouth_, ORB / 2 - 7, ORB / 2 + 16 - mh / 2);
+        }
+    } else {
+        last_mouth_ = -1;
+    }
+
     // Two sparks ride the ribbon's orbit; dimmer when "behind" the orb.
-    float speed = mood_ == Mood::Thinking ? 2.6f : mood_ == Mood::Working ? 1.8f : mood_ == Mood::Sleepy ? 0.15f : 0.55f;
+    float speed = mood_ == Mood::Speaking ? 1.1f : mood_ == Mood::Thinking ? 2.6f : mood_ == Mood::Working ? 1.8f : mood_ == Mood::Sleepy ? 0.15f : 0.55f;
     if (!reduce_motion) spark_theta_ += speed * dt;
     const float tilt = ART_RING_TILT * (float)M_PI / 180.f;
     for (int i = 0; i < 2; i++) {

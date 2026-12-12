@@ -16,5 +16,6 @@ const char *link_last_close();
 // Push-to-talk. voice_begin() starts the mic and streams audio to the Mac; returns 0 if
 // there is no Mac session or the mic is unavailable. voice_finish() stops the mic and sends
 // voice.end (after the last audio frame) or voice.cancel.
-uint32_t voice_begin();
+// target: "" = a normal request, "session:<id>" = dictate a prompt into that Claude Code session.
+uint32_t voice_begin(const char *target = "");
 void voice_finish(bool cancel);

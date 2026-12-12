@@ -19,10 +19,14 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import audit, keystore, permissions, research, voice
+from . import audit, keystore, llm, mac, permissions, research, usage, voice
+from .assistant import Brain, direct_command, forget, load_memory, remember
+from .trace import Trace, recent as recent_traces
 from .link import KIND_AUDIO, DeviceLink, LinkError
 from .sessions import SessionManager
 from .tts import SabrinaVoice
+
+RESEARCH_WORDS = re.compile(r"^(find|look for|shop for|get me)\b|\b(price|prices|under \$|cheapest|deals?|in stock|news|weather|score|scores|reviews?)\b", re.I)
 
 ROOT = Path(__file__).resolve().parent.parent
 PORTS = range(8765, 8771)
@@ -89,7 +93,11 @@ class Companion:
         self._cfg_id = 0
         self.sessions = SessionManager(self.ask_approval, self.on_session_change,
                                        lambda: self.perms["claude_projects"])
-        self.tts = SabrinaVoice()
+        self.tts = SabrinaVoice(on_event=self.on_tts_event)
+        self.brain = Brain(self)
+        self.trace: Trace | None = None
+        self.mac_recent: deque = deque(maxlen=20)
+        self.loop = None
         self.speech = {"stt": "waiting", "tts": "waiting"}
         self.token = secrets.token_urlsafe(24)
         self.port = None
@@ -119,7 +127,9 @@ class Companion:
                 "voices": permissions.VOICES, "folders": list(permissions.FOLDERS),
                 "sessions": self.sessions.list(),
                 "approvals": [{k: v for k, v in a.items() if k != "future"} for a in self.approvals.values()],
-                "firmware": self.firmware, "events": list(self.events)[-60:], "audit": audit.tail(40)}
+                "firmware": self.firmware, "events": list(self.events)[-60:], "audit": audit.tail(40),
+                "latency": recent_traces()[:15], "mac_recent": list(self.mac_recent)[:12],
+                "api": llm.usage_summary(), "api_conf": llm.load_conf(), "memory": load_memory()}
 
     # ------------------------------------------------------------------ device link
     async def device_send(self, obj: dict):
@@ -213,12 +223,14 @@ class Companion:
             pass
         elif t == "voice.start":
             self.tts.stop()
-            self.capture = {"id": m.get("id"), "pcm": bytearray(), "rate": m.get("rate", 16000), "t0": time.time()}
+            self.capture = {"id": m.get("id"), "pcm": bytearray(), "rate": m.get("rate", 16000), "t0": time.time(),
+                            "target": m.get("target", "")}
             self.broadcast({"type": "voice", "state": "listening"})
         elif t == "voice.end":
             cap, self.capture = self.capture, None
             if cap and cap["id"] == m.get("id"):
-                self.start_request(self.handle_voice(bytes(cap["pcm"]), cap["rate"]))
+                cap["t_end"], cap["device_ms"] = time.time(), m.get("ms")
+                self.start_request(self.handle_voice(bytes(cap["pcm"]), cap["rate"], cap))
         elif t == "voice.cancel":
             self.capture = None
             self.broadcast({"type": "voice", "state": "cancelled"})
@@ -234,6 +246,14 @@ class Companion:
                 a["answered_via"] = "device"
         elif t == "session.stop":
             self.start_request(self.stop_session(m.get("id"), confirmed=True), keep_running=True)
+        elif t == "mac.run":
+            name = m.get("tool", "")
+            if name in mac.REGISTRY and mac.REGISTRY[name].risk == "auto":
+                tr = self.new_trace("device", f"[{name}]")
+                tr.route = "mac." + name
+                self.start_request(self.run_mac(name, m.get("args") or {}, tr), keep_running=True)
+        elif t == "session.new":
+            self.start_request(self.start_session_by_words("start"), keep_running=True)
         elif t == "sessions.refresh":
             await self.push_sessions()
         elif t == "result.open":
@@ -267,11 +287,58 @@ class Companion:
                                 "detail": ascii_text(detail, 90), "progress": progress})
         self.broadcast({"type": "assist", "state": state, "title": title, "detail": detail})
 
+    def _voice_ready(self):
+        vol = (self.device_status.get("config") or {}).get("volume", 80) / 100
+        self.tts.volume = max(0.1, min(1.0, vol))
+        self.tts.fallback_voice = self.perms.get("voice", "Samantha")
+        return bool(self.perms.get("spoken_replies"))
+
+    def _reply_to_device(self, text: str):
+        if self.loop and text:
+            asyncio.ensure_future(self.device_send({"t": "reply", "text": ascii_text(text, 90)}))
+
+    def speak(self, text: str):
+        """Say a whole reply (Voice A, streamed)."""
+        if text:
+            self.broadcast({"type": "say", "text": text})
+            self._reply_to_device(text)
+            if self._voice_ready():
+                self.tts.say(text)
+
+    def speak_stream(self, delta: str):
+        """Text arriving from a streaming model: spoken sentence by sentence."""
+        self._reply_buf = getattr(self, "_reply_buf", "") + delta
+        self.broadcast({"type": "say_delta", "text": delta})
+        if self._voice_ready():
+            self.tts.feed(delta)
+
+    def speak_flush(self):
+        self.tts.flush()
+        self._reply_to_device(getattr(self, "_reply_buf", ""))
+        self._reply_buf = ""
+
     async def say(self, text):
-        self.broadcast({"type": "say", "text": text})
-        if self.perms.get("spoken_replies") and text:
-            vol = (self.device_status.get("config") or {}).get("volume", 80) / 100
-            asyncio.create_task(self.tts.speak(text, volume=max(0.1, vol), fallback_voice=self.perms.get("voice", "Samantha")))
+        self.speak(text)
+
+    def on_tts_event(self, kind, info):
+        """Called from the voice thread."""
+        if not self.loop:
+            return
+        def handle():
+            tr = self.trace
+            if kind == "first_audio" and tr:
+                tr.mark("first_audio")
+                tr.facts.setdefault("voice_engine", info.get("engine"))
+            if kind == "idle":
+                if tr and "first_audio" in tr.marks and "handled" in tr.marks:  # not while still working
+                    tr.mark("speech_done")
+                    tr.close()
+                self.broadcast({"type": "speech", "speaking": False})
+                asyncio.ensure_future(self.device_send({"t": "speaking", "on": False}))
+            elif kind == "first_audio":
+                self.broadcast({"type": "speech", "speaking": True})
+                asyncio.ensure_future(self.device_send({"t": "speaking", "on": True}))
+        self.loop.call_soon_threadsafe(handle)
 
     def start_request(self, coro, keep_running=False):
         if not keep_running and self.request_task and not self.request_task.done():
@@ -292,56 +359,206 @@ class Companion:
             await self.say("Hmm, that didn't work. Sorry!")
 
     # ------------------------------------------------------------------ requests
-    async def handle_voice(self, pcm: bytes, rate: int):
+    async def handle_voice(self, pcm: bytes, rate: int, cap: dict | None = None):
+        tr = self.new_trace("voice")
         secs = len(pcm) / 2 / rate
         rms, peak = voice.pcm_stats(pcm)
+        tr.facts.update({"audio_s": round(secs, 2), "peak": peak})
+        if cap and cap.get("t_end"):
+            # how long after the device stopped talking the last audio reached the Mac
+            tr.facts["transfer_lag_ms"] = max(0, round(((cap["t_end"] - cap["t0"]) - (cap.get("device_ms") or secs * 1000) / 1000) * 1000))
         self.broadcast({"type": "voice", "state": "received", "seconds": round(secs, 2), "rms": round(rms), "peak": peak})
         if secs < 0.4 or peak < 250:
             await self.assist("error", "I heard nothing", "Hold the screen while you talk")
+            tr.close()
             return
         await self.assist("thinking", "Thinking", "Transcribing...")
         text = await voice.transcribe_pcm(pcm, rate)
+        tr.mark("stt")
+        tr.text = text
         audit.record("voice.transcript", seconds=round(secs, 1), text=text)
         if not text:
             await self.assist("error", "I didn't catch that", "Try again a little closer")
+            tr.close()
             return
         await self.device_send({"t": "voice.ack", "text": ascii_text(text, 80)})
         self.broadcast({"type": "heard", "text": text})
-        await self.handle_request(text, "voice")
+        target = (cap or {}).get("target", "")
+        if target.startswith("session:") and self.sessions.get(target[8:]):
+            # dictated on the device's Claude Code page: goes straight to that session
+            tr.route = "claude.dictate"
+            sid = target[8:]
+            try:
+                self.followed = sid
+                await self.sessions.prompt(sid, text)
+                self.speak("Sent to Claude Code.")
+            except RuntimeError as e:
+                await self.assist("error", "Session busy", str(e)[:80])
+            tr.mark("handled")
+            return
+        await self.handle_request(text, "voice", tr)
 
-    async def handle_request(self, text: str, source: str):
+    def new_trace(self, source, text=""):
+        if self.trace and not self.trace.closed:
+            self.trace.close()
+        self.trace = Trace(source, text)
+        return self.trace
+
+    async def handle_request(self, text: str, source: str, tr: Trace | None = None):
+        tr = tr or self.new_trace(source, text)
+        try:
+            await self._route(text, source, tr)
+        finally:
+            tr.mark("handled")
+            self.broadcast({"type": "trace", "trace": tr.public()})
+            if not self.tts.speaking:
+                tr.close()
+            else:  # closes when her voice finishes (on_tts_event); safety net:
+                self.loop.call_later(30, tr.close)
+
+    async def _route(self, text: str, source: str, tr: Trace):
         audit.record("request", source=source, text=text)
         if self.locked:
             await self.assist("error", "Sabrina is paused", "Resume her on the Mac dashboard")
             return
         clean = re.sub(r"^\s*(hey\s+)?sabrina[,.!]?\s*", "", text, flags=re.I).strip()
-        low = clean.lower()
+        low = clean.lower().rstrip("?.! ")
         theme = next((THEME_WORDS[w] for w in re.findall(r"[a-z]+", low) if w in THEME_WORDS), None)
         mentions_code = re.search(r"\b(claude|code|firmware|source|flash|deploy|build)\b", low)
+        def route(name):
+            tr.route = name
+            tr.mark("routed")
 
         m = re.search(r"\b(?:ask|tell|get|have)\s+claude(?:\s+code)?\s+(?:to\s+)?(.+)", clean, re.I)
         if m:
+            route("claude.prompt")
             return await self.ask_claude(m.group(1).strip())
         if theme and re.search(r"\b(theme|accent|colou?r|look|ring)\b", low) and not mentions_code:
+            route("theme")
             return await self.change_theme(theme)
         stop_words = re.search(r"\b(stop|interrupt|cancel|halt|kill|end)\b", low)
         if stop_words and (re.search(r"\b(session|claude)\b", low) or self.sessions.find(low)[0]):
+            route("claude.stop")
             return await self.stop_session_by_words(low)
-        if re.search(r"what (do )?you know about me", low):
-            return await self.about_me()
-        if re.search(r"\b(start|open|begin|new)\b", low) and re.search(r"\bclaude\b", low) and "session" in low:
+        if re.search(r"\b(start|open|begin|new|launch)\b", low) and re.search(r"\bclaude\b", low) and "session" in low:
+            route("claude.start")
+            if re.search(r"vs ?code|visual studio", low):
+                return await self.vscode_claude_session()
             return await self.start_session_by_words(clean)
         if re.search(r"\bclaude\b", low) and re.search(r"\b(doing|working|status|up to|busy)\b", low):
+            route("claude.status")
             return await self.claude_status()
+        if re.search(r"what (do )?you know about me", low):
+            route("memory.about")
+            return await self.about_me()
+        m = re.match(r"^remember (?:that )?(.+)$", clean, re.I)
+        if m:
+            route("memory.add")
+            remember(m.group(1))
+            await self.assist("done", "Remembered", m.group(1)[:80])
+            return self.speak("Got it, I'll remember that.")
+        m = re.match(r"^forget (?:that |about )?(.+)$", clean, re.I)
+        if m:
+            route("memory.forget")
+            gone = forget(m.group(1))
+            await self.assist("done", "Forgotten" if gone else "Nothing to forget", m.group(1)[:80])
+            return self.speak("Done, it's gone." if gone else "I didn't have anything like that saved.")
+        if re.match(r"^(repeat that|say that again|what did you (just )?say)$", low):
+            route("repeat")
+            return self.speak(self.brain.last_reply or "I haven't said anything yet!")
         if DESTRUCTIVE.search(low):
+            route("refused")
             audit.record("action.refused", text=text, reason="destructive request by voice")
             await self.assist("error", "I won't do that", "Deleting needs you to pick exact files on the Mac")
-            await self.say("I won't delete anything from a voice command. Pick the exact files on your Mac and I can help from there.")
+            return self.speak("I won't delete anything from a voice command. Pick the exact files on your Mac and I can help from there.")
+        if re.search(r"\bopen\b.*\b(sabrina )?dashboard\b", low):
+            route("mac.dashboard")
+            mac.chrome_open_url(f"http://127.0.0.1:{self.port}/?t={self.token}")
+            await self.assist("done", "Dashboard", "Opened in Chrome")
+            return self.speak("Here's your dashboard.")
+        cmd = direct_command(clean)
+        if cmd:
+            route("mac." + cmd[0])
+            return await self.run_mac(cmd[0], cmd[1], tr, ack=cmd[2])
+        if re.search(r"\bbest result\b", low):
+            route("research.open_best")
+            q = re.sub(r"(search the web|and )?(open )?(the )?best result( for)?", "", clean, flags=re.I).strip() or clean
+            data = await self.brain.research(q, tr, web=True, open_page=False)
+            url = next((i.get("url") for i in data.get("items", []) if i.get("url", "").startswith("http")), None)
+            if url:
+                mac.chrome_open_url(url)
             return
-        fm = re.search(r"\bopen\b.*\b(downloads|documents|desktop)\b", low)
-        if fm:
-            return await self.open_folder(fm.group(1).capitalize())
-        return await self.research(clean)
+        if RESEARCH_WORDS.search(low):
+            route("research")
+            self.speak("Looking that up.")
+            return await self.brain.research(clean, tr, web=True)
+        route("chat")
+        await self.assist("thinking", "Thinking", ascii_text(clean, 80))
+        await self.brain.chat(clean, tr)
+        if not self.tts.speaking:
+            await self.assist("idle")
+
+    async def run_mac(self, name: str, args: dict, tr: Trace, ack: str | None = None, speak=True):
+        if ack and speak:
+            self.speak(ack)
+        await self.assist("working", "On it", mac.REGISTRY[name].summary if name in mac.REGISTRY else name)
+        res = await mac.run(name, args, approver=self.ask_approval, allowed_folders=self.perms.get("open_folders", []))
+        tr.mark("action_done")
+        entry = {"ts": time.strftime("%H:%M:%S"), "tool": name, "args": args, "ok": res.ok, "title": res.title,
+                 "detail": res.detail, "ms": tr.marks.get("action_done")}
+        self.mac_recent.appendleft(entry)
+        self.broadcast({"type": "mac", "entry": entry, "data": res.data})
+        await self.device_send({"t": "mac.recent", "items": [{"title": ascii_text(e["title"], 28), "ok": e["ok"],
+                                                               "ts": e["ts"]} for e in list(self.mac_recent)[:5]]})
+        await self.assist("done" if res.ok else "error", res.title or ("Done" if res.ok else "Didn't work"), res.detail)
+        tr.mark("device_updated")
+        if speak and res.say and not (ack and res.ok and len(res.say) < 18):
+            self.speak(res.say)
+        return res
+
+    async def show_results(self, rid: str, data: dict, open_page: bool):
+        items, self.card_urls = [], []
+        for it in data.get("items", [])[:3]:
+            price = (it.get("price") or "").strip()
+            items.append({"title": ascii_text(it.get("title", ""), 60), "value": ascii_text(price, 12),
+                          "unit": "CAD" if price.startswith("$") else "",
+                          "meta": ascii_text(f"{it.get('store', '')} - {it.get('availability', '')}", 70)})
+            self.card_urls.append(it.get("url", ""))
+        await self.device_send({"t": "card", "header": ascii_text(data.get("header", "Answer"), 40), "items": items,
+                                "text": ascii_text(data.get("text", ""), 240)})
+        if self.trace:
+            self.trace.mark("device_updated")
+        audit.record("research.result", question=data.get("question"), items=data.get("items", []), checked=data.get("checked"))
+        self.broadcast({"type": "card", "question": data.get("question"), "data": data, "rid": rid})
+        if open_page:
+            mac.chrome_open_url(f"http://127.0.0.1:{self.port}/results/{rid}?t={self.token}")
+
+    async def claude_tool(self, op: str, text: str, session: str) -> str:
+        if op == "status":
+            return json.dumps(self.sessions.list()[:5])
+        if op == "stop":
+            s, _ = self.sessions.find(session.lower() or "session")
+            if not s:
+                return "no matching managed session"
+            await self.stop_session(s.id, confirmed=False)
+            return f"stop requested for {s.name}"
+        if op == "start":
+            s = await self.sessions.start("Sabrina project", SABRINA_PROJECT)
+            return f"started {s.name}"
+        await self.ask_claude(text)
+        return "sent to Claude Code; progress shows on the device"
+
+    async def vscode_claude_session(self):
+        """Open VS Code on the project and start a real managed Claude Code session whose live
+        transcript is open in an editor tab (the extension has no supported external API)."""
+        await self.assist("working", "Opening VS Code", "Sabrina project")
+        res = await mac.run("vscode_open", {"project": "Sabrina"})
+        if not self.perms.get("claude_sessions"):
+            return await self.assist("error", "Not allowed", "Claude sessions are off in the dashboard")
+        s = await self.sessions.start("Sabrina project", SABRINA_PROJECT)
+        await asyncio.to_thread(mac.code_cli, "-r", str(self.sessions.transcript_path(s)))
+        await self.assist("done", "Claude Code ready", "Live session open in VS Code")
+        self.speak("VS Code's open, and a fresh Claude Code session is ready. What should it work on?")
 
     async def about_me(self):
         """Answers from the approved local summary only (no AI call), so it's exact and editable."""
@@ -435,44 +652,6 @@ class Companion:
         await self.say("On it! I've handed that to Claude Code. Watch my screen for progress.")
         await self.sessions.prompt(s.id, prompt)
 
-    async def open_folder(self, name: str):
-        if name not in self.perms.get("open_folders", []):
-            audit.record("action.denied", action="open_folder", folder=name, reason="not permitted")
-            await self.assist("error", "Not allowed yet", f"Allow 'Open {name}' on the Mac dashboard")
-            await self.say(f"I'm not allowed to open {name} yet. You can allow it on the dashboard.")
-            return
-        path = os.path.expanduser(permissions.FOLDERS[name])
-        subprocess.run(["open", path], check=True)
-        audit.record("action.open_folder", folder=name)
-        await self.assist("done", f"Opened {name}", "On your Mac")
-        await self.say(f"Opened {name} on your Mac.")
-
-    async def research(self, question: str):
-        if not self.perms.get("web_research"):
-            await self.assist("error", "Web answers are off", "Turn them on in the dashboard")
-            return
-        await self.assist("working", "Looking it up", ascii_text(question, 80))
-
-        async def progress(kind, detail):
-            await self.assist("working", "Searching the web" if kind == "Searching" else "Reading results",
-                              ascii_text(detail, 80))
-
-        data = await research.answer(question, self.perms.get("profile_summary", False), progress)
-        items, self.card_urls = [], []
-        for it in data.get("items", [])[:3]:
-            price = it.get("price", "").strip()
-            items.append({"title": ascii_text(it.get("title", ""), 60), "value": ascii_text(price, 12),
-                          "unit": "CAD" if price.startswith("$") else "",
-                          "meta": ascii_text(f"{it.get('store', '')} - {it.get('availability', '')}", 70)})
-            self.card_urls.append(it.get("url", ""))
-        card = {"t": "card", "header": ascii_text(data.get("header", "Answer"), 40), "items": items,
-                "text": ascii_text(data.get("text", ""), 240)}
-        await self.device_send(card)
-        audit.record("research.result", question=question, items=data.get("items", []), checked=data.get("checked"),
-                     cost_usd=data.get("cost_usd"))
-        self.broadcast({"type": "card", "question": question, "data": data})
-        await self.say(data.get("say", ""))
-
     async def open_result(self, index: int):
         if not (0 <= index < len(self.card_urls)) or not self.card_urls[index].startswith(("https://", "http://")):
             return
@@ -535,7 +714,11 @@ class Companion:
                 await self.assist("error", "Claude hit a problem", s.last)
 
     async def push_sessions(self):
-        items = [{"id": s["id"], "name": ascii_text(s["name"], 28), "state": s["state"], "last": ascii_text(s["last"], 80)}
+        def short_model(m):
+            m = (m or "").replace("claude-", "").replace("-", " ")
+            return m.replace("opus", "Opus").replace("sonnet", "Sonnet").replace("haiku", "Haiku").replace(" 5 5", " 5.5")
+        items = [{"id": s["id"], "name": ascii_text(s["name"], 28), "state": s["state"], "last": ascii_text(s["last"], 80),
+                  "model": short_model(s.get("model")), "ctx": (s.get("context") or {}).get("percent")}
                  for s in self.sessions.list()]
         await self.device_send({"t": "sessions", "items": items})
 
@@ -569,10 +752,10 @@ class Companion:
     async def guard(self, request, handler):
         if request.host not in (f"127.0.0.1:{self.port}", f"localhost:{self.port}"):
             return web.json_response({"error": "bad host"}, status=403)  # DNS-rebinding guard
-        if request.path == "/" and request.query.get("t"):
+        if request.query.get("t") and request.method == "GET":
             if not hmac.compare_digest(request.query["t"], self.token):
                 return web.json_response({"error": "bad token"}, status=401)
-            resp = web.HTTPFound("/")
+            resp = web.HTTPFound(request.path)
             resp.set_cookie("sabrina", self.token, httponly=True, samesite="Strict")
             raise resp
         auth = request.headers.get("Authorization", "")
@@ -691,6 +874,80 @@ class Companion:
                                     "detail": "Flashing new firmware - keep the cable in"})
         return web.json_response({"ok": True})
 
+    async def h_usage(self, request):
+        return web.json_response(usage.summary(self.sessions))
+
+    async def device_feeds(self):
+        """Keeps the device's MacBook and Usage screens current (only while linked)."""
+        n = 0
+        while True:
+            await asyncio.sleep(5)
+            if self.link_state != "linked":
+                continue
+            n += 1
+            try:
+                info = (await asyncio.to_thread(mac.system_info)).data
+                await self.device_send({"t": "mac.status", "app": ascii_text(info.get("front_app", ""), 24),
+                                        "battery": info.get("battery"), "charging": "charg" in (info.get("battery_state") or ""),
+                                        "cpu": round(info.get("cpu", 0)), "mem": round(info.get("mem", 0))})
+                if n % 3 == 1:
+                    await self.device_send(usage.device_summary(self.sessions))
+            except Exception as e:
+                audit.record("feed.error", error=str(e))
+
+    async def h_latency(self, request):
+        return web.json_response(recent_traces())
+
+    async def h_mac_tools(self, request):
+        return web.json_response({"tools": mac.describe(), "recent": list(self.mac_recent), "front_app": mac.front_app()})
+
+    async def h_mac_run(self, request):
+        body = await request.json()
+        tr = self.new_trace("dashboard", f"[{body.get('tool')}]")
+        tr.route = "mac." + str(body.get("tool"))
+        res = await self.run_mac(body.get("tool", ""), body.get("args") or {}, tr)
+        tr.close()
+        return web.json_response({"ok": res.ok, "say": res.say, "title": res.title, "detail": res.detail, "data": res.data})
+
+    async def h_memory(self, request):
+        if request.method == "POST":
+            body = await request.json()
+            if body.get("text"):
+                remember(body["text"])
+            elif body.get("forget"):
+                forget(body["forget"])
+        return web.json_response(load_memory())
+
+    async def h_api_conf(self, request):
+        conf = llm.save_conf(await request.json())
+        audit.record("api.settings", conf=conf)
+        return web.json_response(conf)
+
+    async def h_results(self, request):
+        data = self.brain.results.get(request.match_info["rid"])
+        if not data:
+            return web.Response(status=404, text="Result not found (the companion restarted?)")
+        esc = lambda x: (str(x or "")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+        cards = "".join(f'''<a class="card" href="{esc(i.get('url'))}" rel="noopener noreferrer"><div class="price">{esc(i.get('price'))}</div>
+            <div class="title">{esc(i.get('title'))}</div><div class="meta">{esc(i.get('store'))} &middot; {esc(i.get('availability'))}</div>
+            <div class="url">{esc(i.get('url'))}</div></a>''' for i in data.get("items", []))
+        html = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sabrina: {esc(data.get('header'))}</title><style>
+:root{{--bg:#090D13;--s:#121923;--l:#1E2733;--t:#F5F7FA;--m:#8792A2;--a:#39D7CF}}
+body{{margin:0;background:var(--bg);color:var(--t);font:16px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;padding:48px 24px}}
+main{{max-width:880px;margin:0 auto}} .k{{color:var(--a);font-size:13px;letter-spacing:.12em;text-transform:uppercase}}
+h1{{font-size:34px;font-weight:600;margin:6px 0 4px}} .q{{color:var(--m);margin-bottom:28px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}}
+.card{{display:block;background:var(--s);border:1px solid var(--l);border-radius:16px;padding:20px;color:inherit;text-decoration:none}}
+.card:hover{{border-color:var(--a)}} .price{{font-size:30px;font-weight:300;color:var(--a)}} .title{{font-weight:600;margin:6px 0}}
+.meta{{color:var(--m);font-size:14px}} .url{{color:var(--m);font-size:12px;margin-top:10px;word-break:break-all}}
+.note{{color:var(--m);font-size:13px;margin-top:28px}} p.text{{font-size:18px}}</style></head><body><main>
+<div class="k">Sabrina found</div><h1>{esc(data.get('header'))}</h1><div class="q">&ldquo;{esc(data.get('question'))}&rdquo; &middot; checked {esc(data.get('checked', '').replace('T', ' '))}</div>
+{f'<div class="grid">{cards}</div>' if cards else f'<p class="text">{esc(data.get("text"))}</p>'}
+<p class="note">Prices in CAD as shown on each store's page when checked; tax and shipping extra. Sabrina never buys anything.</p>
+</main></body></html>'''
+        return web.Response(text=html, content_type="text/html")
+
     async def serve(self):
         app = web.Application(middlewares=[self.guard])
         app.add_routes([web.get("/", self.h_index), web.get("/ws", self.h_ws), web.get("/api/state", self.h_state),
@@ -700,7 +957,11 @@ class Companion:
                         web.get("/api/sessions/{sid}", self.h_session_get),
                         web.post("/api/sessions/{sid}/{action}", self.h_session_action),
                         web.post("/api/permissions", self.h_perms), web.post("/api/kill", self.h_kill),
-                        web.post("/api/resume", self.h_resume), web.post("/api/firmware-status", self.h_firmware)])
+                        web.post("/api/resume", self.h_resume), web.post("/api/firmware-status", self.h_firmware),
+                        web.get("/api/latency", self.h_latency), web.get("/api/usage", self.h_usage), web.get("/api/mac", self.h_mac_tools),
+                        web.post("/api/mac/run", self.h_mac_run), web.get("/api/memory", self.h_memory),
+                        web.post("/api/memory", self.h_memory), web.post("/api/api-conf", self.h_api_conf),
+                        web.get("/results/{rid}", self.h_results)])
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=2.0)
         await runner.setup()
         for port in PORTS:
@@ -720,6 +981,7 @@ class Companion:
         return runner
 
     async def run(self, open_browser=True):
+        self.loop = asyncio.get_running_loop()
         audit.prune()
         runner = await self.serve()
         url = f"http://127.0.0.1:{self.port}/?t={self.token}"
@@ -736,6 +998,7 @@ class Companion:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop.set)
         dev_task = asyncio.create_task(self.device_loop())
+        asyncio.create_task(self.device_feeds())
         await stop.wait()
         print("\nStopping: interrupting managed Claude sessions and closing the link...")
         self.tts.stop()
@@ -773,24 +1036,19 @@ class Companion:
         await self.warm_stt()
         self.speech["stt"] = "ready"
         self.speech["tts"] = "loading" if self.tts.configured else "macOS say (no voice reference)"
-        await self.tts.warm()
+        await asyncio.to_thread(self.tts.warm)
         if self.tts.configured:
             self.speech["tts"] = "error: " + self.tts.error if self.tts.error else "ready (Sabrina's voice)"
         self.broadcast({"type": "speech", **self.speech})
 
     async def warm_stt(self):
-        """Loads (and on first run downloads) the Whisper model so the first request is quick."""
-        import tempfile
-        fd, path = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
+        """Loads Whisper and runs it once on real speech so the first spoken request isn't slow."""
         try:
-            voice.write_wav(path, b"\0\0" * 8000)
-            await asyncio.to_thread(voice.transcribe, path)
+            await voice.transcribe_pcm(voice.warm_clip())
             self.broadcast({"type": "stt", "ready": True, "model": voice.STT_MODEL})
         except Exception as e:
             self.broadcast({"type": "stt", "ready": False, "error": str(e)})
-        finally:
-            os.unlink(path)
+
 
 def single_instance():
     """Only one companion may run: the device accepts one Mac session at a time, and two companions

@@ -5,7 +5,7 @@
 #include "lvgl.h"
 #include "theme.h"
 
-enum class Mood : uint8_t { Idle, Listening, Thinking, Working, Happy, Concerned, Sleepy, Error };
+enum class Mood : uint8_t { Idle, Listening, Thinking, Working, Happy, Concerned, Sleepy, Error, Speaking };
 
 class Character {
   public:
@@ -35,5 +35,5 @@ class Character {
     uint32_t next_blink_ = 3000, blink_start_ = 0, look_ms_ = 0;
     float spark_theta_ = 0;
     uint32_t last_ms_ = 0;
-    int last_bob_ = 0, last_halo_ = -1;
+    int last_bob_ = 0, last_halo_ = -1, last_mouth_ = -1;
 };

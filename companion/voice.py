@@ -11,6 +11,7 @@ import math
 import os
 import tempfile
 import wave
+from pathlib import Path
 
 STT_MODEL = os.environ.get("SABRINA_STT_MODEL", "mlx-community/whisper-large-v3-turbo")
 _say_proc = None
@@ -44,7 +45,32 @@ def transcribe(wav_path: str) -> str:
     return text
 
 
+def trim_silence(pcm: bytes, rate: int = 16000) -> bytes:
+    """Drops silence before and after the words (a long hold is mostly silence)."""
+    import numpy as np
+    x = np.frombuffer(pcm, np.int16).astype(np.float32)
+    if len(x) < rate // 2:
+        return pcm
+    frame = rate // 50
+    e = np.sqrt(np.convolve(x * x, np.ones(frame) / frame, "same"))
+    idx = np.where(e > max(60.0, float(np.percentile(e, 20)) * 3.5))[0]  # relative to the room's noise floor (the device mic is quiet)
+    if not len(idx):
+        return pcm
+    s, t = max(0, idx[0] - rate // 4), min(len(x), idx[-1] + int(rate * 0.35))
+    return x[s:t].astype(np.int16).tobytes()
+
+
+def warm_clip() -> bytes:
+    """Real speech for warming Whisper up (silence skips the decoder, leaving it cold)."""
+    import numpy as np
+    import soundfile as sf
+    from scipy.signal import resample_poly
+    a, sr = sf.read(str(Path(__file__).resolve().parent.parent / "voices" / "sabrina_ref.wav"))
+    return (resample_poly(a, 2, 3) * 20000).astype(np.int16).tobytes()
+
+
 async def transcribe_pcm(pcm: bytes, rate: int = 16000) -> str:
+    pcm = trim_silence(pcm, rate)
     fd, path = tempfile.mkstemp(suffix=".wav", prefix="sabrina-")
     os.close(fd)
     try:

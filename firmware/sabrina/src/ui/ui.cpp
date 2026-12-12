@@ -25,13 +25,13 @@ static const int CX = 180, CY = 150;      // Sabrina's centre
 static const int TITLE_Y = 254, SUB_Y = 294, DOTS_Y = 344, STATUS_Y = 22;
 static const uint32_t LISTEN_MAX_MS = 30000;
 
-enum Page { PAGE_HOME, PAGE_SESSIONS, PAGE_SETTINGS, PAGE_COUNT };
+enum Page { PAGE_HOME, PAGE_MAC, PAGE_SESSIONS, PAGE_USAGE, PAGE_SETTINGS, PAGE_COUNT };
 enum Assist { A_BOOT, A_IDLE, A_LISTEN, A_THINK, A_WORK, A_DONE, A_ERROR, A_UPDATE };
 enum Modal { M_NONE, M_RESULT, M_APPROVAL, M_PAIR };
 enum SetRow { ROW_THEME, ROW_BRIGHT, ROW_HAPTICS, ROW_MOTION, ROW_MIC, ROW_WIFI, ROW_MAC, ROW_ABOUT, ROW_COUNT };
 
 struct CardItem { String title, value, unit, meta; };
-struct Sess { String id, name, state, last; };
+struct Sess { String id, name, state, last, model; int ctx; };
 
 // ---------------------------------------------------------------- state
 static lv_obj_t *s_scr, *s_aura, *s_ring, *s_title, *s_sub, *s_status, *s_dots[PAGE_COUNT];
@@ -52,6 +52,7 @@ static const char *volatile s_screen_id = "boot";
 
 // listening
 static bool s_listening, s_listen_cancel;
+static String s_listen_target;  // "" or "session:<id>" (dictating into a Claude Code session)
 static uint32_t s_listen_ms;
 static lv_point_t s_press_pt;
 static int s_level_smooth;
@@ -75,6 +76,22 @@ static int s_appr_sel;
 static bool s_appr_danger;
 static uint32_t s_appr_ms;
 static lv_obj_t *s_m_pair, *s_pair_code;
+// MacBook page
+static lv_obj_t *s_pg_mac, *s_mac_app, *s_mac_stat[3], *s_mac_roller, *s_mac_last;
+static const char *MAC_ACTIONS[][3] = {  // label, tool, json args
+    {"Open Chrome", "chrome_open", "{}"},       {"Volume up", "volume", "{\"level\":\"up\"}"},
+    {"Volume down", "volume", "{\"level\":\"down\"}"}, {"Play / pause", "media_play_pause", "{}"},
+    {"Open VS Code", "vscode_open", "{}"},       {"Sabrina project", "vscode_open", "{\"project\":\"Sabrina\"}"},
+    {"System check", "system_info", "{}"}};
+static const int MAC_ACTION_COUNT = sizeof(MAC_ACTIONS) / sizeof(MAC_ACTIONS[0]);
+// Usage page
+static lv_obj_t *s_pg_use, *s_use_ring, *s_use_big, *s_use_unit, *s_use_title, *s_use_l1, *s_use_l2;
+static bool s_use_api_view;
+static JsonDocument s_usage;
+// speaking
+static bool s_speaking;
+static String s_reply;
+static uint32_t s_reply_ms;
 static lv_obj_t *s_minis[2];
 
 // ---------------------------------------------------------------- helpers
@@ -285,12 +302,20 @@ static void render_stage()
         else { title = "Hey, " + s_cfg.name; sub = s_cfg.mic ? "Hold to talk" : "Mic is off - see Settings"; }
         break;
     }
-    case A_LISTEN: title = "Listening"; sub = s_listen_cancel ? "Release to cancel" : "Release to send"; mood = Mood::Listening; break;
+    case A_LISTEN:
+        title = "Listening";
+        sub = s_listen_cancel ? "Release to cancel" : s_listen_target.length() ? "Release to send to Claude Code" : "Release to send";
+        mood = Mood::Listening;
+        break;
     case A_THINK: if (!title.length()) title = "Thinking"; if (!sub.length()) sub = "One moment"; mood = Mood::Thinking; break;
     case A_WORK: if (!title.length()) title = "Working"; mood = Mood::Working; break;
     case A_DONE: if (!title.length()) title = "Done"; mood = Mood::Happy; break;
     case A_ERROR: if (!title.length()) title = "Something went wrong"; if (!sub.length()) sub = "Tap to dismiss"; mood = Mood::Error; break;
     case A_UPDATE: if (!title.length()) title = "Updating"; mood = Mood::Working; break;
+    }
+    if (s_speaking && (s_assist == A_IDLE || s_assist == A_DONE) && linked()) {
+        mood = Mood::Speaking;
+        if (s_reply.length()) sub = s_reply;
     }
     if (s_flash_until && millis() < s_flash_until) sub = s_flash_text;
     lv_point_t sz;
@@ -329,7 +354,7 @@ static void set_dots()
         bool on = i == s_page;
         lv_obj_set_width(s_dots[i], on ? 16 : 6);
         lv_obj_set_style_bg_color(s_dots[i], on ? s_theme.accent : PAL.dim, 0);
-        lv_obj_align(s_dots[i], LV_ALIGN_TOP_MID, (i - 1) * 16, DOTS_Y);
+        lv_obj_align(s_dots[i], LV_ALIGN_TOP_MID, (i * 2 - (PAGE_COUNT - 1)) * 7 + (i > s_page ? 5 : i < s_page ? -5 : 0), DOTS_Y);
     }
 }
 
@@ -347,7 +372,7 @@ static const char *state_label(const String &st, lv_color_t &c)
 
 static void render_sessions()
 {
-    bool any = !s_sessions.empty() && linked();
+    bool any = linked();
     show(s_sess_roller, any);
     show(s_sess_state, any);
     show(s_sess_last, any);
@@ -362,16 +387,26 @@ static void render_sessions()
         if (i) opts += "\n";
         opts += s_sessions[i].name;
     }
+    opts += "\n+ New session";
     if (opts != lv_roller_get_options(s_sess_roller)) lv_roller_set_options(s_sess_roller, opts.c_str(), LV_ROLLER_MODE_NORMAL);
     int idx = lv_roller_get_selected(s_sess_roller);
-    if (idx >= (int)s_sessions.size()) idx = s_sessions.size() - 1;
+    if (idx >= (int)s_sessions.size()) {
+        set_text(s_sess_state, "New Claude Code session");
+        lv_obj_set_style_text_color(s_sess_state, s_theme.accent, 0);
+        set_text(s_sess_last, "In ~/Projects/Sabrina", 1);
+        set_text(s_sess_hint, "Tap to start one");
+        return;
+    }
     const Sess &s = s_sessions[idx];
     lv_color_t c;
     const char *st = state_label(s.state, c);
-    set_text(s_sess_state, String(LV_SYMBOL_BULLET " ") + st);
+    String extra = s.model.length() ? "  " LV_SYMBOL_BULLET "  " + s.model : "";
+    if (s.ctx >= 0) extra += "  " LV_SYMBOL_BULLET "  " + String(s.ctx) + "% ctx";
+    set_text(s_sess_state, String(LV_SYMBOL_BULLET " ") + st + extra, 1);
     lv_obj_set_style_text_color(s_sess_state, c, 0);
     set_text(s_sess_last, s.last, 2);
-    set_text(s_sess_hint, s.state == "running" || s.state == "awaiting_approval" ? "Tap to stop this session" : "Turn to choose");
+    set_text(s_sess_hint, s.state == "running" || s.state == "awaiting_approval" ? "Tap to stop  " LV_SYMBOL_BULLET "  hold to dictate"
+                                                                                  : "Hold to dictate a prompt");
 }
 
 static String setting_value(int row, bool editing)
@@ -413,6 +448,64 @@ static void render_settings()
     set_text(s_set_hint, setting_hint(row), 1);
 }
 
+static void render_mac()
+{
+    JsonVariant st = s_usage["mac"];
+    set_text(s_mac_app, st.isNull() ? (linked() ? "Checking..." : "Mac offline") : String(st["app"] | "Desktop"), 1);
+    char b[24];
+    const char *lbl[3] = {"Battery", "CPU", "RAM"};
+    int val[3] = {st["battery"] | -1, st["cpu"] | -1, st["mem"] | -1};
+    for (int i = 0; i < 3; i++) {
+        if (val[i] < 0) snprintf(b, sizeof(b), "--\n%s", lbl[i]);
+        else snprintf(b, sizeof(b), "%d%%\n%s", val[i], lbl[i]);
+        set_text(s_mac_stat[i], b);
+    }
+    JsonVariant last = s_usage["mac_recent"][0];
+    set_text(s_mac_last, last.isNull() ? "Tap to run" : String((last["ok"] | false) ? LV_SYMBOL_OK " " : LV_SYMBOL_CLOSE " ") +
+                                                         String(last["title"] | "") + "  " + String(last["ts"] | ""), 1);
+}
+
+static void render_usage()
+{
+    JsonVariant u = s_usage["usage"];
+    JsonVariant ses = u["session"];
+    bool api = s_use_api_view || ses.isNull();
+    if (u.isNull()) {
+        set_text(s_use_big, "--");
+        set_text(s_use_unit, "");
+        set_text(s_use_title, linked() ? "Loading usage" : "Mac offline");
+        set_text(s_use_l1, "");
+        set_text(s_use_l2, "");
+        lv_arc_set_value(s_use_ring, 0);
+        return;
+    }
+    if (api) {
+        float month = u["api_month"] | 0.0f, limit = u["api_limit"] | 0.0f;
+        int pct = limit > 0 ? (int)lrintf(100 * month / limit) : 0;
+        lv_arc_set_value(s_use_ring, LV_CLAMP(0, pct, 100));
+        char b[24];
+        snprintf(b, sizeof(b), "$%.2f", month);
+        set_text(s_use_big, b);
+        set_text(s_use_unit, "API this month");
+        snprintf(b, sizeof(b), "of $%.0f limit", limit);
+        set_text(s_use_title, b);
+        String l1 = "Today $" + String(u["api_today"] | 0.0f, 2) + "  " LV_SYMBOL_BULLET "  " + String(u["api_calls"] | 0) + " calls";
+        set_text(s_use_l1, l1);
+        set_text(s_use_l2, "Plan usage: unavailable");
+    } else {
+        int pct = ses["context_pct"].isNull() ? -1 : (int)lrintf(ses["context_pct"].as<float>());
+        lv_arc_set_value(s_use_ring, pct < 0 ? 0 : LV_CLAMP(0, pct, 100));
+        set_text(s_use_big, pct < 0 ? "--" : String(pct) + "%");
+        set_text(s_use_unit, "context");
+        set_text(s_use_title, String(ses["name"] | "") , 1);
+        long tin = ses["tokens_in"] | 0L, tout = ses["tokens_out"] | 0L;
+        char b[48];
+        snprintf(b, sizeof(b), "%ldk in  " LV_SYMBOL_BULLET "  %ldk out", tin / 1000, tout / 1000);
+        set_text(s_use_l1, b);
+        set_text(s_use_l2, String(ses["model"] | "") + "  " LV_SYMBOL_BULLET "  est. $" + String(ses["cost"] | 0.0f, 2), 1);
+    }
+}
+
 static void show_page(Page p)
 {
     if (s_listening) return;
@@ -425,6 +518,10 @@ static void show_page(Page p)
     show(s_sub, home);
     show(s_pg_sess, p == PAGE_SESSIONS);
     show(s_pg_set, p == PAGE_SETTINGS);
+    show(s_pg_mac, p == PAGE_MAC);
+    show(s_pg_use, p == PAGE_USAGE);
+    if (p == PAGE_MAC) render_mac();
+    if (p == PAGE_USAGE) render_usage();
     if (p == PAGE_SESSIONS) {
         render_sessions();
         if (linked()) outbox_push("{\"t\":\"sessions.refresh\"}");
@@ -540,7 +637,7 @@ static void appr_btn_cb(lv_event_t *e)
 
 // ---------------------------------------------------------------- push-to-talk
 
-static void listen_start()
+static void listen_start(const char *target = "")
 {
     String t, h;
     if (!s_cfg.mic) {
@@ -554,7 +651,8 @@ static void listen_start()
         return;
     }
     if (s_assist == A_THINK || s_assist == A_WORK) outbox_push("{\"t\":\"request.cancel\"}");  // barge in
-    if (!voice_begin()) {
+    s_listen_target = target;
+    if (!voice_begin(target)) {
         set_assist(A_ERROR, "Microphone unavailable", "Try again in a moment");
         return;
     }
@@ -636,9 +734,27 @@ static void handle_mac(const String &json)
         s_sessions.clear();
         for (JsonObject it : d["items"].as<JsonArray>()) {
             if (s_sessions.size() >= 8) break;
-            s_sessions.push_back({it["id"] | "", it["name"] | "", it["state"] | "", it["last"] | ""});
+            s_sessions.push_back({it["id"] | "", it["name"] | "", it["state"] | "", it["last"] | "", it["model"] | "",
+                                  it["ctx"].isNull() ? -1 : (int)lrintf(it["ctx"].as<float>())});
         }
         if (s_page == PAGE_SESSIONS) render_sessions();
+    } else if (t == "mac.status") {
+        s_usage["mac"] = d;
+        if (s_page == PAGE_MAC) render_mac();
+    } else if (t == "mac.recent") {
+        s_usage["mac_recent"] = d["items"];
+        if (s_page == PAGE_MAC) render_mac();
+    } else if (t == "usage") {
+        s_usage["usage"] = d;
+        if (s_page == PAGE_USAGE) render_usage();
+    } else if (t == "speaking") {
+        s_speaking = d["on"] | false;
+        if (!s_speaking && millis() - s_reply_ms > 1500) s_reply = "";
+        render_stage();
+    } else if (t == "reply") {
+        s_reply = d["text"] | "";
+        s_reply_ms = millis();
+        render_stage();
     } else if (t == "toast") {
         flash(d["text"] | "", 3000);
         render_stage();
@@ -690,13 +806,14 @@ static void knob_step(int dir)
         haptic(HAPTIC_TICK_LIGHT);
         return;
     }
-    lv_obj_t *roller = s_page == PAGE_SETTINGS ? s_set_roller : (s_page == PAGE_SESSIONS && !s_sessions.empty() && linked()) ? s_sess_roller : nullptr;
+    lv_obj_t *roller = s_page == PAGE_SETTINGS ? s_set_roller : (s_page == PAGE_SESSIONS && linked()) ? s_sess_roller
+                       : s_page == PAGE_MAC ? s_mac_roller : nullptr;
     if (roller) {
         int idx = lv_roller_get_selected(roller) + dir;
         if (idx >= 0 && idx < (int)lv_roller_get_option_cnt(roller)) {
             lv_roller_set_selected(roller, idx, LV_ANIM_ON);
             if (s_page == PAGE_SETTINGS) render_settings();
-            else render_sessions();
+            else if (s_page == PAGE_SESSIONS) render_sessions();
             haptic(HAPTIC_TICK_LIGHT);
             return;
         }
@@ -735,9 +852,26 @@ static void on_tap()
         }
         return;
     }
+    if (s_page == PAGE_MAC) {
+        if (!linked()) return;
+        int i = lv_roller_get_selected(s_mac_roller);
+        outbox_push(String("{\"t\":\"mac.run\",\"tool\":\"") + MAC_ACTIONS[i][1] + "\",\"args\":" + MAC_ACTIONS[i][2] + "}");
+        set_text(s_mac_last, String("Running: ") + MAC_ACTIONS[i][0], 1);
+        haptic(HAPTIC_CLICK);
+        return;
+    }
+    if (s_page == PAGE_USAGE) {
+        s_use_api_view = !s_use_api_view;
+        render_usage();
+        haptic(HAPTIC_TICK_LIGHT);
+        return;
+    }
     if (s_page == PAGE_SESSIONS) {
-        if (s_sessions.empty() || !linked()) {
-            if (linked()) outbox_push("{\"t\":\"sessions.refresh\"}");
+        if (!linked()) return;
+        if ((int)lv_roller_get_selected(s_sess_roller) >= (int)s_sessions.size()) {
+            outbox_push("{\"t\":\"session.new\"}");
+            set_text(s_sess_hint, "Starting...");
+            haptic(HAPTIC_CLICK);
             return;
         }
         const Sess &s = s_sessions[lv_roller_get_selected(s_sess_roller)];
@@ -792,7 +926,12 @@ static void screen_event(lv_event_t *e)
     } else if (code == LV_EVENT_LONG_PRESSED) {
         if (s_modal == M_NONE && s_page == PAGE_HOME) listen_start();
         else if (s_modal == M_RESULT) listen_start();
-        else if (s_modal == M_NONE && !s_set_editing) show_page(PAGE_HOME);
+        else if (s_modal == M_NONE && s_page == PAGE_SESSIONS && linked() &&
+                 (int)lv_roller_get_selected(s_sess_roller) < (int)s_sessions.size()) {
+            String target = "session:" + s_sessions[lv_roller_get_selected(s_sess_roller)].id;
+            show_page(PAGE_HOME);
+            listen_start(target.c_str());
+        } else if (s_modal == M_NONE && !s_set_editing) show_page(PAGE_HOME);
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         listen_finish();
     } else if (code == LV_EVENT_SHORT_CLICKED) {
@@ -800,6 +939,7 @@ static void screen_event(lv_event_t *e)
     } else if (code == LV_EVENT_GESTURE && indev && !s_listening) {
         lv_dir_t dir = lv_indev_get_gesture_dir(indev);
         if (s_modal == M_RESULT && dir == LV_DIR_BOTTOM) close_modal();
+        else if (s_modal == M_NONE && dir == LV_DIR_BOTTOM && s_page != PAGE_HOME && !s_set_editing) show_page(PAGE_HOME);
         else if (s_modal == M_NONE && !s_set_editing && (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT))
             show_page((Page)((s_page + (dir == LV_DIR_LEFT ? 1 : -1) + PAGE_COUNT) % PAGE_COUNT));
     }
@@ -818,6 +958,8 @@ static void apply_config()
     lv_obj_set_style_text_color(s_pair_code, s_theme.accent, 0);
     lv_obj_set_style_text_color(s_set_roller, PAL.text, LV_PART_SELECTED);
     lv_obj_set_style_text_color(s_sess_roller, PAL.text, LV_PART_SELECTED);
+    lv_obj_set_style_text_color(s_mac_roller, PAL.text, LV_PART_SELECTED);
+    lv_obj_set_style_arc_color(s_use_ring, s_theme.accent, LV_PART_INDICATOR);
     display_set_brightness(s_cfg.brightness);
     set_dots();
     refresh_status();
@@ -999,6 +1141,57 @@ static void build_pages()
     s_sess_last = label(s_pg_sess, &lv_font_montserrat_16, PAL.text, 250, 262);
     s_sess_empty = label(s_pg_sess, &font_light_30, PAL.text, 280, 150);
     s_sess_hint = label(s_pg_sess, &lv_font_montserrat_16, PAL.muted, 240, 306);
+
+    // MacBook
+    s_pg_mac = panel();
+    h = icon(s_pg_mac, ICON_MAC, &font_icons_18);
+    lv_obj_set_style_text_color(h, PAL.muted, 0);
+    lv_obj_align(h, LV_ALIGN_TOP_MID, 0, 52);
+    s_mac_app = label(s_pg_mac, &font_light_30, PAL.text, 270, 76);
+    lv_obj_t *row = lv_obj_create(s_pg_mac);
+    plain(row);
+    lv_obj_set_size(row, 250, 50);
+    lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 120);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    for (int i = 0; i < 3; i++) {
+        s_mac_stat[i] = lv_label_create(row);
+        lv_obj_set_style_text_font(s_mac_stat[i], &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(s_mac_stat[i], PAL.muted, 0);
+        lv_obj_set_style_text_align(s_mac_stat[i], LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(s_mac_stat[i], "--");
+    }
+    s_mac_roller = roller(s_pg_mac, 178);
+    lv_obj_set_style_text_font(s_mac_roller, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(s_mac_roller, &lv_font_montserrat_24, LV_PART_SELECTED);
+    lv_obj_set_style_text_line_space(s_mac_roller, 12, 0);
+    String opts;
+    for (int i = 0; i < MAC_ACTION_COUNT; i++) opts += String(i ? "\n" : "") + MAC_ACTIONS[i][0];
+    lv_roller_set_options(s_mac_roller, opts.c_str(), LV_ROLLER_MODE_NORMAL);
+    s_mac_last = label(s_pg_mac, &lv_font_montserrat_14, PAL.muted, 230, 292);
+
+    // Usage
+    s_pg_use = panel();
+    s_use_ring = lv_arc_create(s_pg_use);
+    lv_obj_remove_style_all(s_use_ring);
+    lv_obj_clear_flag(s_use_ring, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(s_use_ring, 200, 200);
+    lv_obj_align(s_use_ring, LV_ALIGN_TOP_MID, 0, 46);
+    lv_arc_set_rotation(s_use_ring, 135);
+    lv_arc_set_bg_angles(s_use_ring, 0, 270);
+    lv_arc_set_range(s_use_ring, 0, 100);
+    lv_obj_set_style_arc_width(s_use_ring, 10, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_use_ring, PAL.line, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(s_use_ring, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_arc_rounded(s_use_ring, true, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_use_ring, 10, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(s_use_ring, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(s_use_ring, true, LV_PART_INDICATOR);
+    s_use_big = label(s_pg_use, &font_light_56, PAL.text, 0, 104);
+    s_use_unit = label(s_pg_use, &lv_font_montserrat_16, PAL.muted, 0, 168);
+    s_use_title = label(s_pg_use, &lv_font_montserrat_20, PAL.text, 260, 252);
+    s_use_l1 = label(s_pg_use, &lv_font_montserrat_16, PAL.muted, 250, 282);
+    s_use_l2 = label(s_pg_use, &lv_font_montserrat_14, PAL.dim, 230, 306);
 
     // Settings
     s_pg_set = panel();

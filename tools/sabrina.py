@@ -642,6 +642,49 @@ def cmd_mic_test(args):
         print("Transcript:", transcribe(str(out)) or "(nothing recognised)")
 
 
+def cmd_api_key(args):
+    from companion import llm
+    if args.remove:
+        llm.delete_key()
+        print("Removed Sabrina's Anthropic API key from the macOS Keychain.")
+        return
+    if not sys.stdin.isatty():
+        die("Run ./sabrina api-key in your own Terminal: it asks for the key with hidden input.")
+    print("Paste your Anthropic API key (it stays hidden; stored only in the macOS Keychain,")
+    print("service 'sabrina-anthropic'; never sent to the device, the project or logs).")
+    key = getpass.getpass("API key: ").strip()
+    if not key.startswith("sk-ant-") or len(key) < 40:
+        die("That doesn't look like an Anthropic API key (they start with sk-ant-). Nothing saved.")
+    if key.startswith("sk-ant-admin"):
+        die("That's an Admin API key. Sabrina needs a normal API key for Claude requests. Nothing saved.")
+    llm.set_key(key)
+    key = None
+    print("Saved. Checking access...")
+    cmd_api_check(args)
+
+
+def cmd_api_check(args):
+    import asyncio
+    from companion import llm
+    r = asyncio.run(llm.check_access())
+    if not r["ok"]:
+        die(f"API check failed: {r['error']}")
+    print(f"The key works and can see {r['available']} models.")
+    for role, (mid, ok) in r["models"].items():
+        print(f"  {role:<6} {mid:<20} {'available' if ok else 'NOT available to this key'}")
+    v = asyncio.run(llm.verify_call())
+    print(f"Test request to {llm.FAST}: replied {v['reply']!r} in {v['latency_ms']} ms (estimated cost ${v['cost_usd']:.6f}).")
+    s = llm.usage_summary()
+    print(f"Monthly limit ${s['limit_usd']:.2f}; Sabrina has used about ${s['month_usd']:.4f} this month (estimate).")
+    print("Note: a normal API key can't read your credit balance; see docs/CLAUDE_USAGE.md.")
+
+
+def cmd_api_limit(args):
+    from companion import llm
+    c = llm.save_conf({"monthly_limit_usd": args.usd})
+    print(f"Sabrina's monthly API limit is now ${c['monthly_limit_usd']:.2f}.")
+
+
 def cmd_dashboard(args):
     try:
         info = json.loads(COMPANION_FILE.read_text())
@@ -698,6 +741,11 @@ def main():
     p = add("mic-test", cmd_mic_test, "record from the device microphone to a WAV (USB)")
     p.add_argument("--ms", type=int, default=3000)
     p.add_argument("--transcribe", action="store_true")
+    p = add("api-key", cmd_api_key, "store Sabrina's Anthropic API key in the macOS Keychain (hidden input)")
+    p.add_argument("--remove", action="store_true")
+    add("api-check", cmd_api_check, "check which models the key can use + one tiny test request")
+    p = add("api-limit", cmd_api_limit, "set Sabrina's monthly API spending limit in USD")
+    p.add_argument("usd", type=float)
     add("dashboard", cmd_dashboard, "open the running companion's dashboard in your browser")
     p = add("companion", cmd_companion, "run the Mac companion (dashboard, voice, Claude sessions)")
     p.add_argument("--no-open", action="store_true", help="don't open the dashboard in the browser")
