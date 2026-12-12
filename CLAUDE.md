@@ -29,6 +29,8 @@ You may be running as a **managed session started by Sabrina** (voice request fr
 
 - **Runtime** ("change your accent to violet"): `theme` setting, instant, stored on the device, no build.
 - **Firmware** ("ask Claude Code to change your UI"): edit C++ under `firmware/sabrina/src/`, `./sabrina build`, then `./sabrina deploy`. Colours of each theme live in `firmware/sabrina/src/ui/theme.cpp` (`THEMES[]`, `PAL`). Character geometry: `src/ui/character.cpp`; artwork masks: `scripts/gen_assets.py` (then rebuild). Layout and screens: `src/ui/ui.cpp`.
+- **Colour changes:** the device keeps a saved theme *name* (`theme`, default "teal") and draws that palette from `THEMES[]` in `src/ui/theme.cpp`. To change how Sabrina looks after a flash, edit the colours of the palette in use (e.g. the `"teal"` entry's accent, or the ring/edge colours in `ui.cpp`). Changing the default theme name in `config.h` does nothing on a device that already saved a theme.
+- Use the Read/Grep/Glob tools to search and the Edit tool to change source (pre-approved). Shell edits (`sed -i`) trigger approval cards.
 - After a visual firmware change, take `./sabrina shot` and look at it. A screenshot is LVGL's rendering, not proof the panel looks right; say so.
 
 ## Firmware layout (`firmware/sabrina/`)

@@ -643,7 +643,8 @@ class Companion:
             await self.assist("working", "Starting Claude Code", "Sabrina project")
             s = await self.sessions.start("Sabrina project", SABRINA_PROJECT)
         prompt = (f"Caleb asked by voice, through Sabrina: \"{instruction}\"\n\n"
-                  "This is the Sabrina firmware project (see CLAUDE.md). Make the change in the source code. "
+                  "This is the Sabrina firmware project (see CLAUDE.md, including the note on colour changes). "
+                  "Make the change in the source code with the Edit tool. "
                   "Run ./sabrina build to check it compiles. If the change should appear on the device, run "
                   "./sabrina deploy (that asks Caleb for approval on the device before flashing). Finish with one "
                   "short plain sentence saying what changed.")

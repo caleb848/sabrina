@@ -130,7 +130,9 @@ class SessionManager:
             can_use_tool=can_use_tool,
             system_prompt={"type": "preset", "preset": "claude_code",
                            "append": ("You were started by Sabrina, Caleb's desk assistant, as a managed session. "
-                                      "Keep status lines short. Flashing firmware needs Caleb's approval on the device.")},
+                                      "Keep status lines short. Flashing firmware needs Caleb's approval on the device. "
+                                      "Use the Read, Grep and Glob tools to look around and the Edit tool to change files "
+                                      "(pre-approved); use Bash only for `./sabrina build` (exactly that, no pipes) and `./sabrina deploy`.")},
         )
         s.client = ClaudeSDKClient(options=opts)
         audit.record("claude.session.start", id=s.id, name=s.name, cwd=cwd)
