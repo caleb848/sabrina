@@ -1,6 +1,41 @@
-# Sabrina: status (V2, 2026-12-12, 02:05)
+# Sabrina: status (V5 in progress, 2026-12-12, 21:10)
 
 Legend: **Verified** = tested on the real device or Mac, with evidence. **Implemented, untested** = code in place but not exercised. **Blocked** = needs something from Caleb. V1 results (pairing, encrypted link, backups, recovery) still hold; see git history and docs/.
+
+All V3, V4 and V5 work and the profile work is **uncommitted** (last commit 5745f36, tag `v2-baseline`). Device firmware: build 2026-12-12 20:38:10 (hands-free mic stream).
+
+## V5: browser automation (details: docs/BROWSER_AUTOMATION.md)
+
+| Item | Status |
+|---|---|
+| A. "Open ProjectSignal and click Active Projects" | **Verified (typed)**: click done at 1.25 s, URL changed to /projects/ |
+| B. Open Cedar and explain why it's blocked | **Verified (typed)**: every fact matches the page. One nuance: she made the Oct 28 slip sound conditional. |
+| C. Scenario Mode, three-day delay | **Implemented, not run live**: needs ProjectSignal in the front tab |
+| D. Section tour + overdue approvals + lowest health | **Implemented, not run live** |
+| E. Persistence check (reload with your OK, compare fields) | **Implemented, not run live**. ProjectSignal saves nothing (static site). |
+| Hands-free voice runs of A to E | To do |
+| Excel / SharePoint | **Not built.** Graph needs an app registration your IT approves; local writes would rewrite whole workbooks, so they're off. Options in the doc. |
+
+## Profile (private/SABRINA_USER_PROFILE.md)
+
+| Item | Status |
+|---|---|
+| Full profile integrated | **Verified**. Parsed locally into 32 facts. Each request sends only up to 5 matching facts, never the file. "What do you know about me" sends the background sections only. |
+| "Sabrina, what do you know about me?" | **Verified (typed)**: 5 sentences, every fact present in the profile; $0.0005 |
+| Update / delete | "Forget that ..." hides matching facts (stored in private/profile_hidden.json; the original file is untouched). Dashboard endpoint `/api/profile` is in place; a dashboard list UI is still to do. |
+
+## V3 / V4
+
+| Item | Status |
+|---|---|
+| Screen awareness: "look at Project Signal, tell me what's happening" | **Verified**: every fact checked against the page, no touching |
+| "Hey Sabrina" wake word | **Verified** by you: wake ack 0.11 s after you stop talking |
+| Hands-free conversation, no touching | **Verified** by you (multi-turn; her own voice dropped 30 times as echo) |
+| Call commands (stay on the call, stop talking, end our call, go to sleep, stop listening) | **Implemented, untested** live |
+| Faster call turns (small.en STT, filler filter, early first clause) | **Implemented, not re-measured** |
+| 10-interaction latency test (avg, median, p95) | To do (needs you speaking) |
+| Test G: interruption, mute, approvals by voice | To do |
+| V4 Claude Code monitoring + notifications | **Not started**. Plan: Claude Code hooks in `~/.claude/settings.json` that post to the companion. That edits your global settings, so it needs your OK first. |
 
 ## V2 success criteria
 

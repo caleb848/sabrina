@@ -26,9 +26,9 @@ static const int TITLE_Y = 254, SUB_Y = 294, DOTS_Y = 344, STATUS_Y = 22;
 static const uint32_t LISTEN_MAX_MS = 30000;
 
 enum Page { PAGE_HOME, PAGE_MAC, PAGE_SESSIONS, PAGE_USAGE, PAGE_SETTINGS, PAGE_COUNT };
-enum Assist { A_BOOT, A_IDLE, A_LISTEN, A_THINK, A_WORK, A_DONE, A_ERROR, A_UPDATE };
+enum Assist { A_BOOT, A_IDLE, A_LISTEN, A_THINK, A_WORK, A_DONE, A_ERROR, A_UPDATE, A_LOOK };
 enum Modal { M_NONE, M_RESULT, M_APPROVAL, M_PAIR };
-enum SetRow { ROW_THEME, ROW_BRIGHT, ROW_HAPTICS, ROW_MOTION, ROW_MIC, ROW_WIFI, ROW_MAC, ROW_ABOUT, ROW_COUNT };
+enum SetRow { ROW_THEME, ROW_BRIGHT, ROW_HAPTICS, ROW_MOTION, ROW_MIC, ROW_HANDS, ROW_WIFI, ROW_MAC, ROW_ABOUT, ROW_COUNT };
 
 struct CardItem { String title, value, unit, meta; };
 struct Sess { String id, name, state, last, model; int ctx; };
@@ -90,6 +90,8 @@ static bool s_use_api_view;
 static JsonDocument s_usage;
 // speaking
 static bool s_speaking;
+static bool s_convo;        // hands-free conversation open: follow-ups need no wake word
+static lv_obj_t *s_look_icon;
 static String s_reply;
 static uint32_t s_reply_ms;
 static lv_obj_t *s_minis[2];
@@ -187,7 +189,7 @@ static void aura_draw(lv_event_t *e)
     lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
     uint32_t now = lv_tick_get();
     float t = now / 1000.f;
-    if (s_assist == A_LISTEN && s_page == PAGE_HOME && s_modal == M_NONE) {
+    if ((s_assist == A_LISTEN || (s_convo && s_assist == A_IDLE && !s_speaking)) && s_page == PAGE_HOME && s_modal == M_NONE) {
         lv_draw_line_dsc_t ld;
         lv_draw_line_dsc_init(&ld);
         ld.color = s_listen_cancel ? PAL.dim : s_theme.accent;
@@ -205,7 +207,7 @@ static void aura_draw(lv_event_t *e)
             lv_point_t p2 = {(lv_coord_t)(CX + (r0 + len) * cosf(a)), (lv_coord_t)(CY + (r0 + len) * sinf(a))};
             lv_draw_line(ctx, &ld, &p1, &p2);
         }
-    } else if ((s_assist == A_THINK || s_assist == A_WORK || s_assist == A_UPDATE) && s_page == PAGE_HOME &&
+    } else if ((s_assist == A_THINK || s_assist == A_WORK || s_assist == A_UPDATE || s_assist == A_LOOK) && s_page == PAGE_HOME &&
                s_modal == M_NONE) {
         lv_draw_rect_dsc_t rd;
         lv_draw_rect_dsc_init(&rd);
@@ -236,9 +238,10 @@ static void refresh_status()
     lv_obj_set_style_text_color(s_st_wifi, s_net.wifi_connected ? PAL.text : s_net.wifi_configured ? PAL.warn : PAL.dim, 0);
     lv_label_set_text(s_st_mac, s_net.paired ? ICON_MAC : ICON_UNLINK);
     lv_obj_set_style_text_color(s_st_mac, s_net.mac_linked ? s_theme.accent : PAL.dim, 0);
-    show(s_st_mic, !s_cfg.mic || s_listening);
-    lv_label_set_text(s_st_mic, s_listening ? ICON_MIC : ICON_MIC_OFF);
-    lv_obj_set_style_text_color(s_st_mic, s_listening ? s_theme.accent : PAL.warn, 0);
+    bool live = s_listening || link_streaming();  // the mic is running: always show it
+    show(s_st_mic, !s_cfg.mic || live);
+    lv_label_set_text(s_st_mic, s_cfg.mic ? ICON_MIC : ICON_MIC_OFF);
+    lv_obj_set_style_text_color(s_st_mic, !s_cfg.mic ? PAL.warn : (s_listening || s_assist == A_LISTEN) ? s_theme.accent : PAL.muted, 0);
     char buf[16] = "--:--";
     if (s_net.time_valid) {
         time_t now = time(nullptr);
@@ -265,6 +268,7 @@ static const char *assist_id()
     case A_DONE: return "done";
     case A_ERROR: return "error";
     case A_UPDATE: return "updating";
+    case A_LOOK: return "looking";
     default: return linked() ? "idle" : "offline";
     }
 }
@@ -299,14 +303,22 @@ static void render_stage()
     case A_IDLE: {
         String t, h;
         if (offline_reason(t, h)) { title = t; sub = h; mood = Mood::Sleepy; }
-        else { title = "Hey, " + s_cfg.name; sub = s_cfg.mic ? "Hold to talk" : "Mic is off - see Settings"; }
+        else if (s_convo) { title = "I'm listening"; sub = "Just keep talking"; mood = Mood::Listening; }
+        else { title = "Hey, " + s_cfg.name;
+               sub = !s_cfg.mic ? "Mic is off - see Settings" : link_streaming() ? "Say \"Hey Sabrina\"" : "Hold to talk"; }
         break;
     }
     case A_LISTEN:
-        title = "Listening";
-        sub = s_listen_cancel ? "Release to cancel" : s_listen_target.length() ? "Release to send to Claude Code" : "Release to send";
+        if (s_listening) {  // push-to-talk
+            title = "Listening";
+            sub = s_listen_cancel ? "Release to cancel" : s_listen_target.length() ? "Release to send to Claude Code" : "Release to send";
+        } else {            // hands-free, driven by the Mac
+            if (!title.length()) title = "Listening";
+            if (!sub.length()) sub = "Go ahead";
+        }
         mood = Mood::Listening;
         break;
+    case A_LOOK: if (!title.length()) title = "Looking at your Mac"; mood = Mood::Thinking; break;
     case A_THINK: if (!title.length()) title = "Thinking"; if (!sub.length()) sub = "One moment"; mood = Mood::Thinking; break;
     case A_WORK: if (!title.length()) title = "Working"; mood = Mood::Working; break;
     case A_DONE: if (!title.length()) title = "Done"; mood = Mood::Happy; break;
@@ -324,6 +336,7 @@ static void render_stage()
     set_text(s_title, title, 1);
     set_text(s_sub, sub, 2);
     s_char.set_mood(mood);
+    show(s_look_icon, s_assist == A_LOOK && s_page == PAGE_HOME && s_modal == M_NONE);
     bool ring = s_assist == A_WORK || s_assist == A_UPDATE;
     show(s_ring, ring && s_page == PAGE_HOME && s_modal == M_NONE);
     if (ring && s_progress >= 0) {
@@ -418,6 +431,7 @@ static String setting_value(int row, bool editing)
     case ROW_HAPTICS: v = s_cfg.haptics ? "On" : "Off"; break;
     case ROW_MOTION: v = s_cfg.reduce_motion ? "Reduced" : "Full"; break;
     case ROW_MIC: v = s_cfg.mic ? "On" : "Off"; break;
+    case ROW_HANDS: v = s_cfg.handsfree ? "On" : "Off"; break;
     case ROW_WIFI: v = s_net.wifi_configured ? s_net.ssid : "Not set up"; break;
     case ROW_MAC: v = s_net.paired ? s_net.mac_name : "Not paired"; break;
     case ROW_ABOUT: v = "Sabrina " FW_VERSION; break;
@@ -650,6 +664,12 @@ static void listen_start(const char *target = "")
         haptic(HAPTIC_DOUBLE_CLICK);
         return;
     }
+    if (link_streaming()) {  // hands-free mode: the mic is already streaming; just wake her up
+        outbox_push(String("{\"t\":\"wake\",\"via\":\"touch\",\"target\":\"") + target + "\"}");
+        set_assist(A_LISTEN, "Listening", "Go ahead");
+        haptic(HAPTIC_TICK_STRONG);
+        return;
+    }
     if (s_assist == A_THINK || s_assist == A_WORK) outbox_push("{\"t\":\"request.cancel\"}");  // barge in
     s_listen_target = target;
     if (!voice_begin(target)) {
@@ -690,6 +710,8 @@ static Assist parse_assist(const String &s)
     if (s == "done") return A_DONE;
     if (s == "error") return A_ERROR;
     if (s == "updating") return A_UPDATE;
+    if (s == "listening") return A_LISTEN;
+    if (s == "looking") return A_LOOK;
     return A_IDLE;
 }
 
@@ -747,6 +769,9 @@ static void handle_mac(const String &json)
     } else if (t == "usage") {
         s_usage["usage"] = d;
         if (s_page == PAGE_USAGE) render_usage();
+    } else if (t == "convo") {
+        s_convo = d["on"] | false;
+        render_stage();
     } else if (t == "speaking") {
         s_speaking = d["on"] | false;
         if (!s_speaking && millis() - s_reply_ms > 1500) s_reply = "";
@@ -761,7 +786,8 @@ static void handle_mac(const String &json)
     } else if (t == "page") {
         String p = d["page"] | "home";
         if (s_modal != M_NONE && s_modal != M_PAIR) close_modal();
-        show_page(p == "sessions" ? PAGE_SESSIONS : p == "settings" ? PAGE_SETTINGS : PAGE_HOME);
+        show_page(p == "sessions" || p == "claude" ? PAGE_SESSIONS : p == "settings" ? PAGE_SETTINGS : p == "mac" ? PAGE_MAC
+                  : p == "usage" ? PAGE_USAGE : PAGE_HOME);
     }
 }
 
@@ -799,6 +825,7 @@ static void knob_step(int dir)
         case ROW_HAPTICS: p["haptics"] = !s_cfg.haptics; break;
         case ROW_MOTION: p["reduce_motion"] = !s_cfg.reduce_motion; break;
         case ROW_MIC: p["mic"] = !s_cfg.mic; break;
+        case ROW_HANDS: p["handsfree"] = !s_cfg.handsfree; break;
         }
         String js, err;
         serializeJson(p, js);
@@ -844,7 +871,7 @@ static void on_tap()
     if (s_modal == M_PAIR) return;
     if (s_page == PAGE_SETTINGS) {
         int row = lv_roller_get_selected(s_set_roller);
-        if (row <= ROW_MIC) {
+        if (row <= ROW_HANDS) {
             s_set_editing = !s_set_editing;
             s_set_edit_ms = millis();
             haptic(HAPTIC_CLICK);
@@ -1029,10 +1056,10 @@ static void tick(lv_timer_t *)
     uint32_t now = millis();
 
     // timeouts
-    if (s_listening) {
+    if (s_listening || s_assist == A_LISTEN || s_convo) {
         int lvl = mic_level();
         s_level_smooth = lvl > s_level_smooth ? lvl : (s_level_smooth * 3 + lvl) / 4;
-        if (age(s_listen_ms) > LISTEN_MAX_MS) listen_finish();
+        if (s_listening && age(s_listen_ms) > LISTEN_MAX_MS) listen_finish();
     }
     if (s_assist == A_BOOT && age(s_assist_ms) > 2200) set_assist(A_IDLE);
     if (s_assist == A_DONE && age(s_assist_ms) > 3000) set_assist(A_IDLE);
@@ -1060,7 +1087,8 @@ static void tick(lv_timer_t *)
     bool stage_visible = s_page == PAGE_HOME && s_modal == M_NONE;
     if (stage_visible) {
         s_char.tick(now, s_cfg.reduce_motion);
-        if (s_assist == A_LISTEN || s_assist == A_THINK || s_assist == A_WORK || s_assist == A_UPDATE) aura_invalidate();
+        if (s_assist == A_LISTEN || s_assist == A_THINK || s_assist == A_WORK || s_assist == A_UPDATE || s_assist == A_LOOK ||
+            (s_convo && s_assist == A_IDLE)) aura_invalidate();
         if ((s_assist == A_WORK || s_assist == A_UPDATE) && s_progress < 0) {
             s_spin += 6;
             if (s_spin >= 360) s_spin -= 360;
@@ -1201,7 +1229,7 @@ static void build_pages()
     t = label(s_pg_set, &lv_font_montserrat_16, PAL.muted, 0, 76);
     lv_label_set_text(t, "Settings");
     s_set_roller = roller(s_pg_set, 104);
-    lv_roller_set_options(s_set_roller, "Theme\nBrightness\nHaptics\nMotion\nMicrophone\nWi-Fi\nMac\nAbout", LV_ROLLER_MODE_NORMAL);
+    lv_roller_set_options(s_set_roller, "Theme\nBrightness\nHaptics\nMotion\nMicrophone\nHands-free\nWi-Fi\nMac\nAbout", LV_ROLLER_MODE_NORMAL);
     s_set_value = label(s_pg_set, &lv_font_montserrat_24, PAL.text, 280, 240);
     s_set_hint = label(s_pg_set, &lv_font_montserrat_16, PAL.muted, 240, 280);
 }
@@ -1278,6 +1306,9 @@ void ui_init()
     lv_obj_add_flag(s_ring, LV_OBJ_FLAG_HIDDEN);
 
     s_char.create(s_scr, CX, CY);
+    s_look_icon = icon(s_scr, ICON_MAC, &font_icons_30);
+    lv_obj_align(s_look_icon, LV_ALIGN_TOP_MID, 0, TITLE_Y - 40);
+    lv_obj_add_flag(s_look_icon, LV_OBJ_FLAG_HIDDEN);
     s_title = label(s_scr, &font_light_30, PAL.text, 300, TITLE_Y);
     s_sub = label(s_scr, &lv_font_montserrat_16, PAL.muted, 236, SUB_Y);
     build_pages();

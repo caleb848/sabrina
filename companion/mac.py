@@ -137,11 +137,42 @@ def resolve_project(name: str) -> Path | None:
     return None
 
 
+FOCUS_TAB = """on run argv
+set want to item 1 of argv
+tell application "Google Chrome"
+repeat 20 times
+set wi to 0
+repeat with w in windows
+set wi to wi + 1
+set ti to 0
+repeat with t in tabs of w
+set ti to ti + 1
+if (URL of t) starts with want then
+set active tab index of w to ti
+set index of w to 1
+activate
+return "ok"
+end if
+end repeat
+end repeat
+delay 0.15
+end repeat
+return "missing"
+end tell
+end run"""
+
+
 def chrome_open_url(url: str):
-    """Opens url in a new Chrome tab and brings Chrome to the front (no special permission)."""
+    """Opens url in a new Chrome tab, then brings that exact tab's window to the front.
+    (macOS `open` can drop the tab into a background Chrome window when several are open.)"""
     p = _run(["open", "-a", CHROME, url])
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip() or "couldn't open Chrome")
+    try:  # needs Automation for Chrome; without it the tab still opens, just maybe not in front
+        prefix = url.split("#")[0][:200]
+        _run(["osascript", "-e", FOCUS_TAB, prefix], timeout=6)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- Chrome

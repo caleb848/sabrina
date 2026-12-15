@@ -20,11 +20,13 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from . import audit, keystore, llm, mac, permissions, research, usage, voice
-from .assistant import Brain, direct_command, forget, load_memory, remember
+from .assistant import KNOWN_SITES, SCREEN_Q, Brain, direct_command, forget, load_memory, page_command, remember, screen_command
+from . import screen
 from .trace import Trace, recent as recent_traces
-from .link import KIND_AUDIO, DeviceLink, LinkError
+from .link import KIND_AUDIO, KIND_STREAM, DeviceLink, LinkError
+from .listen import Listener
 from .sessions import SessionManager
-from .tts import SabrinaVoice
+from .tts import SabrinaVoice, intro_text as tts_intro_text
 
 RESEARCH_WORDS = re.compile(r"^(find|look for|shop for|get me)\b|\b(price|prices|under \$|cheapest|deals?|in stock|news|weather|score|scores|reviews?)\b", re.I)
 
@@ -68,6 +70,14 @@ def ascii_text(s: str, limit: int) -> str:
     return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
 
 
+# "Introduce yourself" gets her fixed script (companion/intro.txt), word for word.
+INTRO_ASK = re.compile(r"\b(introduce (?:yourself|you|herself)|tell (?:them|us|everyone|people|the world|linkedin) "
+                       r"(?:about yourself|who you are)|say (?:hi|hello) to (?:everyone|the world|linkedin|them|the camera))\b", re.I)
+# "Start a new conversation" clears the chat turns only; remembered facts and the profile are kept.
+NEW_CONVO = re.compile(r"\b(start (?:a |the )?(?:new|fresh) conversation|(?:a |the )?new conversation|fresh start|start (?:over|fresh)|"
+                       r"reset (?:the |our |this )?(?:conversation|chat)|reset your memory|clear (?:the |our |this )?(?:conversation|chat)|"
+                       r"forget (?:this|our|the) conversation)\b", re.I)
+
 class Companion:
     def __init__(self):
         self.dev = keystore.load_device()
@@ -95,6 +105,7 @@ class Companion:
                                        lambda: self.perms["claude_projects"])
         self.tts = SabrinaVoice(on_event=self.on_tts_event)
         self.brain = Brain(self)
+        self.listener = Listener(self)
         self.trace: Trace | None = None
         self.mac_recent: deque = deque(maxlen=20)
         self.loop = None
@@ -128,8 +139,9 @@ class Companion:
                 "sessions": self.sessions.list(),
                 "approvals": [{k: v for k, v in a.items() if k != "future"} for a in self.approvals.values()],
                 "firmware": self.firmware, "events": list(self.events)[-60:], "audit": audit.tail(40),
-                "latency": recent_traces()[:15], "mac_recent": list(self.mac_recent)[:12],
-                "api": llm.usage_summary(), "api_conf": llm.load_conf(), "memory": load_memory()}
+                "latency": recent_traces()[:15], "listen": self.listener.public(), "mac_recent": list(self.mac_recent)[:12],
+                "api": llm.usage_summary(), "api_conf": llm.load_conf(), "memory": load_memory(),
+                "profile": __import__("companion.profile", fromlist=["facts"]).facts(include_hidden=True)}
 
     # ------------------------------------------------------------------ device link
     async def device_send(self, obj: dict):
@@ -200,6 +212,9 @@ class Companion:
         while True:
             kind, msg = await link.recv()
             self.last_rx = time.time()
+            if kind == KIND_STREAM:
+                self.listener.feed(msg)
+                continue
             if kind == KIND_AUDIO:
                 if self.capture and len(self.capture["pcm"]) < 16000 * 2 * 35:
                     self.capture["pcm"] += msg
@@ -221,6 +236,8 @@ class Companion:
                 await self.say("And I'm back, with fresh firmware!")
         elif t == "pong":
             pass
+        elif t == "wake":  # held the screen in hands-free mode: wake her without the wake word
+            self.start_request(self.listener.start_call(time.time(), quiet=True, via="touch"), keep_running=True)
         elif t == "voice.start":
             self.tts.stop()
             self.capture = {"id": m.get("id"), "pcm": bytearray(), "rate": m.get("rate", 16000), "t0": time.time(),
@@ -330,6 +347,7 @@ class Companion:
                 tr.mark("first_audio")
                 tr.facts.setdefault("voice_engine", info.get("engine"))
             if kind == "idle":
+                self.listener.note_tts_idle()
                 if tr and "first_audio" in tr.marks and "handled" in tr.marks:  # not while still working
                     tr.mark("speech_done")
                     tr.close()
@@ -428,6 +446,20 @@ class Companion:
         def route(name):
             tr.route = name
             tr.mark("routed")
+        if INTRO_ASK.search(low):
+            route("chat.intro")
+            script = tts_intro_text()
+            await self.assist("done", "Hi, I'm Sabrina!", "Caleb's AI companion")
+            self.brain.history.append({"role": "user", "content": clean})
+            self.brain.history.append({"role": "assistant", "content": script})
+            self.brain.last_reply = script
+            return self.speak(script)
+        if NEW_CONVO.search(low):
+            route("chat.new_conversation")
+            self.brain.new_conversation()
+            audit.record("chat.new_conversation", source=source)
+            await self.assist("done", "Fresh start", "Chat cleared - saved memories kept")
+            return self.speak("Fresh start! What's on your mind?")
 
         m = re.search(r"\b(?:ask|tell|get|have)\s+claude(?:\s+code)?\s+(?:to\s+)?(.+)", clean, re.I)
         if m:
@@ -476,10 +508,24 @@ class Companion:
             mac.chrome_open_url(f"http://127.0.0.1:{self.port}/?t={self.token}")
             await self.assist("done", "Dashboard", "Opened in Chrome")
             return self.speak("Here's your dashboard.")
+        m2 = re.match(r"^(.+?)\s+(?:and|then)\s+(.+)$", clean, re.I)
+        first = await asyncio.to_thread(screen_command, m2.group(1)) if m2 else None
+        if first and first[0] == "open_site":      # "open ProjectSignal and click Active Projects"
+            route("screen.open_site+page")
+            if not await self.screen_nav(first[0], first[1], tr):
+                return     # the open step failed and she said why; don't act on some other page
+            pc = page_command(m2.group(2))
+            if not (pc and await self.page_nav(pc, tr)):
+                await self.brain.screen_answer(m2.group(2), tr)
+            return
         cmd = direct_command(clean)
         if cmd:
             route("mac." + cmd[0])
             return await self.run_mac(cmd[0], cmd[1], tr, ack=cmd[2])
+        sc = await asyncio.to_thread(screen_command, clean)
+        if sc:
+            route("screen." + sc[0])
+            return await self.screen_nav(sc[0], sc[1], tr)
         if re.search(r"\bbest result\b", low):
             route("research.open_best")
             q = re.sub(r"(search the web|and )?(open )?(the )?best result( for)?", "", clean, flags=re.I).strip() or clean
@@ -487,6 +533,20 @@ class Companion:
             url = next((i.get("url") for i in data.get("items", []) if i.get("url", "").startswith("http")), None)
             if url:
                 mac.chrome_open_url(url)
+            return
+        pc = page_command(clean) if mac.front_app() == "Google Chrome" else None
+        if pc:
+            route("page." + pc[0])
+            if await self.page_nav(pc, tr):
+                return
+            route("screen.answer")   # nothing on the page matched: let Haiku look and decide
+            await self.brain.screen_answer(clean, tr)
+            return
+        if SCREEN_Q.search(low):
+            route("screen.answer")
+            await self.brain.screen_answer(clean, tr)
+            if not self.tts.speaking:
+                await self.assist("idle")
             return
         if RESEARCH_WORDS.search(low):
             route("research")
@@ -515,6 +575,149 @@ class Companion:
         if speak and res.say and not (ack and res.ok and len(res.say) < 18):
             self.speak(res.say)
         return res
+
+    async def screen_nav(self, action: str, arg: str, tr: Trace):
+        """Direct page navigation; only confirms after it actually happened."""
+        try:
+            if action == "open_site":
+                self.speak("On it!")
+                home = KNOWN_SITES.get(arg)
+                tabs = await asyncio.to_thread(screen.chrome_tabs) if home else []
+                tab = next((t for t in tabs if t["url"].startswith(home)), None) if home else \
+                    await asyncio.to_thread(screen.find_tab, arg)
+                if tab:
+                    at_home = not home or tab["url"].split("#")[0].rstrip("/") == home.rstrip("/")
+                    await asyncio.to_thread(screen.activate_tab, tab, "" if at_home else home)   # "open X" = X's home page
+                    title = tab["title"]
+                else:
+                    await asyncio.to_thread(mac.chrome_open_url, home)
+                    title = arg.title()
+                await asyncio.to_thread(screen.wait_ready)
+                tr.mark("action_done")
+                self.brain.page_note = title
+                await self.assist("done", "Opened", ascii_text(title, 60))
+                self.speak(f"{arg.title()} is up.")
+                return True
+            if action == "scroll":
+                r = await asyncio.to_thread(screen.scroll, arg)
+                tr.mark("action_done")
+                moved = r.get("moved", 0)
+                await self.assist("done", "Scrolled" if moved else "Can't scroll further", f"{arg}")
+                return self.speak("Okay!" if moved else "That's as far as it goes.")
+            if action == "nth_result":
+                info = await asyncio.to_thread(screen.search_result, int(arg))
+                if not info.get("found"):
+                    await self.assist("error", "No search results here", "Search first, then ask")
+                    return self.speak("I don't see search results on this page.")
+                self.speak(f"Opening {info['title'][:60]}.")
+                await asyncio.to_thread(screen.click, info["title"])
+                tr.mark("action_done")
+                await self.assist("done", "Opened", ascii_text(info["title"], 60))
+                self.brain.page_note = info["title"]
+                audit.record("screen.first_result", title=info["title"], url=info["url"])
+        except screen.PageError as e:
+            await self.assist("error", "Can't do that", str(e)[:80])
+            self.speak(f"I can't do that yet: {e}.")
+
+    async def page_nav(self, pc, tr: Trace, depth=0) -> bool:
+        """Direct page action on the visible Chrome tab, verified by re-reading. False = nothing matched."""
+        kind, arg, rest = pc
+        try:
+            if kind == "click":
+                info = await asyncio.to_thread(screen.find_element, arg)
+                if not info.get("found"):
+                    return False
+                if screen.needs_approval(info) and not await self.ask_approval(
+                        title=f'Click "{info["text"][:50]}"?', detail="It may change, send or delete something.",
+                        approve_label="Click", deny_label="Cancel", kicker="Page action"):
+                    self.speak("Okay, I won't.")
+                    return True
+                before = await asyncio.to_thread(screen.location)
+                await asyncio.to_thread(screen.click, arg)
+                await asyncio.sleep(0.7)
+                after = await asyncio.to_thread(screen.location)
+                tr.mark("action_done")
+                moved = after["url"] != before["url"]
+                full = info["text"].split(" | ")[0]
+                i = full.lower().find(arg.lower())   # say what he asked for, not the tile's numbers too
+                label = full[i:i + len(arg)] if i >= 0 else re.split(r"\s+[+\d]", full)[0][:50]
+                await self.assist("done", "Opened" if moved else "Clicked", ascii_text(label, 60))
+                self.brain.page_note = f"{after['title']} ({after['url']})"
+                audit.record("page.click", target=label, url_changed=moved, url=after["url"])
+                if not rest:
+                    self.speak(f"Here's {label}." if moved else f"Clicked {label}.")
+            elif kind == "scroll_to":
+                r = await asyncio.to_thread(screen.scroll_to, arg)
+                if not r.get("found") and len(arg.split()) > 1:   # "scenario mode" vs a heading "Scenario"
+                    r = await asyncio.to_thread(screen.scroll_to, arg.split()[0])
+                if not r.get("found"):
+                    return False
+                tr.mark("action_done")
+                await self.assist("done", "Scrolled to", ascii_text(r["text"], 60))
+                if not rest:
+                    self.speak(f"Here's {r['text'][:40]}.")
+            elif kind == "persist":
+                before = await asyncio.to_thread(screen.form_state)
+                if not before:
+                    self.speak("There's nothing editable on this page to check.")
+                    return True
+                if not await self.ask_approval(title="Reload to check what's saved?",
+                                               detail="Anything this page hasn't saved will reset.",
+                                               approve_label="Reload", deny_label="Cancel", kicker="Page check"):
+                    self.speak("Okay, I'll leave the page as it is.")
+                    return True
+                url = (await asyncio.to_thread(screen.location))["url"]
+                await asyncio.to_thread(screen.reload_page)
+                await asyncio.to_thread(screen.wait_ready)
+                after = await asyncio.to_thread(screen.form_state)
+                tr.mark("action_done")
+                changed = [(k, v, after.get(k, "gone")) for k, v in before.items() if after.get(k) != v]
+                audit.record("page.persist_check", url=url, fields=len(before), changed=changed[:10])
+                if changed:
+                    k, was, now = changed[0]
+                    more = f", plus {len(changed) - 1} other setting{'s' if len(changed) > 2 else ''}" if len(changed) > 1 else ""
+                    await self.assist("done", "Not saved", ascii_text(f"{k}: {was} -> {now}", 60))
+                    self.speak(f"It didn't stick. After a reload, {k.lower()} went from {was} back to {now}{more}. "
+                               "So this page doesn't save those changes; they only last until the tab reloads.")
+                else:
+                    await self.assist("done", "Same after reload", f"{len(before)} fields checked")
+                    self.speak(f"After a reload, all {len(before)} settings read the same as before, so either they're "
+                               "saved or they were already the defaults.")
+                return True
+            elif kind == "delay":
+                n = int(arg) if str(arg).isdigit() else 3
+                btn = await asyncio.to_thread(screen.find_element, f"+{n} days")
+                how = ""
+                if btn.get("found") and btn["text"].strip().lower() == f"+{n} days":
+                    await asyncio.to_thread(screen.click, f"+{n} days")
+                    await asyncio.sleep(0.3)
+                    if await asyncio.to_thread(screen.field_value, "Delay in business days") == str(n):
+                        how = f"pressed +{n} days"
+                if not how:   # no preset button for n (or it didn't take): move the slider itself
+                    r = await asyncio.to_thread(screen.set_value, "delay in business days", n)
+                    if not r.get("found"):
+                        return False
+                    if await asyncio.to_thread(screen.field_value, "Delay in business days") != str(n):
+                        await self.assist("error", "Scenario didn't change", "")
+                        self.speak("I tried to set the delay, but the page didn't take it.")
+                        return True
+                    how = f"set the delay slider to {n}"
+                await asyncio.sleep(0.3)
+                tr.mark("action_done")
+                audit.record("page.scenario", delay_days=n, how=how)
+                await self.assist("done", "Scenario", f"{n}-day delay applied")
+                rest = rest or (f"I just {how} in the scenario simulator. From the scenario result on the page: which milestone "
+                                f"is slipping, and what does a {n}-day delay do to the launch date and the plan?")
+            if rest:
+                nxt = page_command(rest)
+                if nxt and depth < 3 and await self.page_nav(nxt, tr, depth + 1):
+                    return True
+                await self.brain.screen_answer(rest, tr)
+            return True
+        except screen.PageError as e:
+            await self.assist("error", "Can't do that", str(e)[:80])
+            self.speak(f"I can't do that yet: {e}.")
+            return True
 
     async def show_results(self, rid: str, data: dict, open_page: bool):
         items, self.card_urls = [], []
@@ -561,16 +764,18 @@ class Companion:
         self.speak("VS Code's open, and a fresh Claude Code session is ready. What should it work on?")
 
     async def about_me(self):
-        """Answers from the approved local summary only (no AI call), so it's exact and editable."""
-        summary = research.PROFILE_SUMMARY.read_text().strip() if research.PROFILE_SUMMARY.exists() else ""
-        if not summary or not self.perms.get("profile_summary"):
+        """From the full local profile (background sections only) + things he asked her to remember."""
+        from . import profile
+        if not self.perms.get("profile_summary"):
             await self.assist("done", "Not much!", "Personal context is off in the dashboard")
-            await self.say("Honestly, not much. Personal context is switched off on the dashboard.")
-            return
-        await self.device_send({"t": "card", "header": "What I know about you", "items": [],
-                                "text": ascii_text(summary.replace("\n", " "), 240)})
-        await self.say("Just the basics you approved: you're Caleb in London, Ontario, you like prices in Canadian dollars, "
-                       "and you like it short and practical. You can edit that list any time.")
+            return self.speak("Honestly, not much. Personal context is switched off on the dashboard.")
+        facts = [f["text"] for f in profile.about_me()] + [m["text"] for m in load_memory()]
+        tr = self.trace or self.new_trace("voice")
+        blocks = [{"type": "text", "text": "Facts Caleb approved for Sabrina (his private profile; use only these):\n- " + "\n- ".join(facts)}]
+        await self.assist("thinking", "About you", f"{len(facts)} things I know")
+        self.broadcast({"type": "about_me", "facts": facts})
+        await self.brain.chat("What do you know about me? Give a warm, accurate 3-4 sentence summary from those facts only, "
+                              "then say I can ask you to forget anything.", tr, context_blocks=blocks, effort="low")
 
     async def change_theme(self, theme: str):
         await self.set_device_config({"theme": theme})
@@ -919,6 +1124,13 @@ class Companion:
                 forget(body["forget"])
         return web.json_response(load_memory())
 
+    async def h_profile(self, request):
+        from . import profile
+        body = await request.json()
+        profile.set_hidden(body.get("id", ""), bool(body.get("hidden")))
+        audit.record("profile.visibility", id=body.get("id"), hidden=bool(body.get("hidden")))
+        return web.json_response(profile.facts(include_hidden=True))
+
     async def h_api_conf(self, request):
         conf = llm.save_conf(await request.json())
         audit.record("api.settings", conf=conf)
@@ -961,7 +1173,7 @@ h1{{font-size:34px;font-weight:600;margin:6px 0 4px}} .q{{color:var(--m);margin-
                         web.post("/api/resume", self.h_resume), web.post("/api/firmware-status", self.h_firmware),
                         web.get("/api/latency", self.h_latency), web.get("/api/usage", self.h_usage), web.get("/api/mac", self.h_mac_tools),
                         web.post("/api/mac/run", self.h_mac_run), web.get("/api/memory", self.h_memory),
-                        web.post("/api/memory", self.h_memory), web.post("/api/api-conf", self.h_api_conf),
+                        web.post("/api/memory", self.h_memory), web.post("/api/api-conf", self.h_api_conf), web.post("/api/profile", self.h_profile),
                         web.get("/results/{rid}", self.h_results)])
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=2.0)
         await runner.setup()

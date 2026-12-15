@@ -9,7 +9,8 @@ struct Config {
     uint8_t volume = 60;            // 0-100 % (spoken replies; Mac speakers for now)
     bool haptics = true;
     bool reduce_motion = false;
-    bool mic = true;                // false = push-to-talk disabled (privacy)
+    bool mic = true;                // false = microphone off entirely (privacy)
+    bool handsfree = true;          // stream the mic to the paired Mac for "Hey Sabrina" (only while linked)
     String name = "Caleb";          // how Sabrina greets you
     bool clock_24h = false;
     String timezone = "EST5EDT,M3.2.0,M11.1.0";  // America/Toronto

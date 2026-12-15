@@ -26,8 +26,17 @@ MODEL = os.environ.get("SABRINA_TTS_MODEL", "mlx-community/Qwen3-TTS-12Hz-1.7B-B
 SR = 24000
 # Pre-rendered at start-up so acknowledgements are instant.
 PHRASES = ["On it!", "Okay!", "Done!", "Got it.", "Sure thing!", "One sec.", "Opening Chrome.", "Here you go!",
-           "Hmm, that didn't work. Sorry!", "I didn't catch that.", "Stopped.", "Looking that up."]
+           "Hmm, that didn't work. Sorry!", "I didn't catch that.", "Stopped.", "Looking that up.",
+           "Hey! What's up?", "Talk soon!", "I'm all ears.", "Sent to Claude Code.", "Let me look."]
 _SENT_END = re.compile(r"([.!?])(\s+|$)")
+INTRO = Path(__file__).resolve().parent / "intro.txt"   # her scripted "introduce yourself" (spoken word for word)
+
+
+def intro_text() -> str:
+    try:
+        return " ".join(INTRO.read_text().split())
+    except OSError:
+        return ""
 
 
 def _key(text: str) -> Path:
@@ -44,6 +53,7 @@ class SabrinaVoice:
         self._q: queue.Queue = queue.Queue()
         self._gen = 0                     # bumped by stop(); stale work is dropped
         self._buf = ""                    # partial sentence while text streams in
+        self._spoke_first = False         # first chunk of the current reply already queued?
         self._busy = threading.Event()
         self._ready = threading.Event()
         threading.Thread(target=self._worker, daemon=True, name="sabrina-voice").start()
@@ -65,6 +75,12 @@ class SabrinaVoice:
     def feed(self, delta: str):
         """Stream text in; each finished sentence is spoken as soon as it's complete."""
         self._buf += delta
+        if not self._spoke_first and not _SENT_END.search(self._buf) and len(self._buf) > 55:
+            cut = self._buf.find(", ", 25)   # long first sentence: start talking at the first natural pause
+            if 0 < cut < 90:
+                self._q.put((self._gen, self._buf[:cut + 1].strip()))
+                self._buf = self._buf[cut + 2:]
+                self._spoke_first = True
         while True:
             m = _SENT_END.search(self._buf)
             if not m:
@@ -78,11 +94,13 @@ class SabrinaVoice:
             sent, self._buf = self._buf[:cut].strip(), self._buf[cut:]
             if sent:
                 self._q.put((self._gen, sent))
+                self._spoke_first = True
 
     def flush(self):
         if self._buf.strip():
             self._q.put((self._gen, self._buf.strip()))
         self._buf = ""
+        self._spoke_first = False
 
     def stop(self):
         self._gen += 1
@@ -105,7 +123,7 @@ class SabrinaVoice:
         try:
             self._load()
             CACHE.mkdir(parents=True, exist_ok=True)
-            for p in PHRASES:
+            for p in PHRASES + self.sentences(intro_text()):   # the intro too: instant, and the same take every time
                 if not _key(p).exists():
                     np.save(_key(p), self._synth(p))
         except Exception as e:

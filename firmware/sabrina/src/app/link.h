@@ -12,6 +12,8 @@ bool link_active();
 void link_drop();
 // Why the last Mac session ended (for status / diagnostics).
 const char *link_last_close();
+// True while the mic streams to the Mac for hands-free ("Hey Sabrina") listening.
+bool link_streaming();
 
 // Push-to-talk. voice_begin() starts the mic and streams audio to the Mac; returns 0 if
 // there is no Mac session or the mic is unavailable. voice_finish() stops the mic and sends

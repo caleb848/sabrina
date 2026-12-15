@@ -15,7 +15,7 @@ import struct
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 PORT = 4520
-KIND_JSON, KIND_AUDIO = 1, 2
+KIND_JSON, KIND_AUDIO, KIND_STREAM = 1, 2, 3  # 3 = hands-free mic stream
 MAX_FRAME = 4096
 
 

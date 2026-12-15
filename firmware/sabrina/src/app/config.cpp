@@ -19,6 +19,7 @@ static void to_json(const Config &c, JsonDocument &d)
     d["haptics"] = c.haptics;
     d["reduce_motion"] = c.reduce_motion;
     d["mic"] = c.mic;
+    d["handsfree"] = c.handsfree;
     d["name"] = c.name;
     d["clock_24h"] = c.clock_24h;
     d["timezone"] = c.timezone;
@@ -49,12 +50,13 @@ static bool apply(Config &c, JsonObjectConst in, String &err)
             int lo = k == "brightness" ? 5 : 0;
             if (n < lo || n > 100) { err = k + " must be " + lo + "-100"; return false; }
             (k == "brightness" ? c.brightness : c.volume) = (uint8_t)n;
-        } else if (k == "haptics" || k == "reduce_motion" || k == "mic" || k == "clock_24h") {
+        } else if (k == "haptics" || k == "reduce_motion" || k == "mic" || k == "clock_24h" || k == "handsfree") {
             if (!v.is<bool>()) { err = k + " must be true or false"; return false; }
             bool b = v.as<bool>();
             if (k == "haptics") c.haptics = b;
             else if (k == "reduce_motion") c.reduce_motion = b;
             else if (k == "mic") c.mic = b;
+            else if (k == "handsfree") c.handsfree = b;
             else c.clock_24h = b;
         } else if (k == "name") {
             String s = v.as<const char *>() ? v.as<const char *>() : "";

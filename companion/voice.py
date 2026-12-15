@@ -13,9 +13,12 @@ import tempfile
 import wave
 from pathlib import Path
 
-STT_MODEL = os.environ.get("SABRINA_STT_MODEL", "mlx-community/whisper-large-v3-turbo")
+# small.en: ~350 ms per command vs ~720 ms for large-v3-turbo, same accuracy on Caleb's commands (bench 2026-12-12)
+STT_MODEL = os.environ.get("SABRINA_STT_MODEL", "mlx-community/whisper-small.en-mlx")
 _say_proc = None
 
+
+STT_PROMPT = "Sabrina, Claude Code, ProjectSignal, Cedar, Arsenal, Nike Canada, Caleb."   # spelling hints for names
 
 def pcm_stats(pcm: bytes):
     a = array.array("h", pcm)
@@ -37,7 +40,7 @@ def transcribe(wav_path: str) -> str:
     import mlx_whisper
     r = mlx_whisper.transcribe(wav_path, path_or_hf_repo=STT_MODEL, language="en",
                                condition_on_previous_text=False, no_speech_threshold=0.6,
-                               initial_prompt="Sabrina, Claude Code, Nike Canada, Caleb.")
+                               initial_prompt=STT_PROMPT)
     text = (r.get("text") or "").strip()
     # Whisper invents these on near-silence.
     if text.lower().strip(" .!") in {"thank you", "thanks for watching", "you", "bye", ""}:
@@ -67,6 +70,19 @@ def warm_clip() -> bytes:
     from scipy.signal import resample_poly
     a, sr = sf.read(str(Path(__file__).resolve().parent.parent / "voices" / "sabrina_ref.wav"))
     return (resample_poly(a, 2, 3) * 20000).astype(np.int16).tobytes()
+
+
+def transcribe_quick(pcm: bytes, model: str, rate: int = 16000) -> str:
+    """Fast check with a small model (wake phrase / "stop"). No prompt: a hint like "Hey Sabrina" would make
+    Whisper hallucinate the name on noise. The audio is never written to disk."""
+    import mlx_whisper
+    import numpy as np
+    a = np.frombuffer(trim_silence(pcm, rate), np.int16).astype(np.float32) / 32768.0
+    if len(a) < rate // 4:
+        return ""
+    r = mlx_whisper.transcribe(a, path_or_hf_repo=model, language="en", condition_on_previous_text=False,
+                               no_speech_threshold=0.6)
+    return (r.get("text") or "").strip()
 
 
 async def transcribe_pcm(pcm: bytes, rate: int = 16000) -> str:

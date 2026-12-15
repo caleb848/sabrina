@@ -15,7 +15,7 @@
 static const uint32_t IDLE_TIMEOUT_MS = 8000;   // the Mac pings every 2 s
 static const uint32_t STATUS_EVERY_MS = 5000;
 static const size_t MAX_FRAME = 4096;
-static const uint8_t KIND_JSON = 1, KIND_AUDIO = 2;
+static const uint8_t KIND_JSON = 1, KIND_AUDIO = 2, KIND_STREAM = 3;  // 3 = hands-free mic stream
 
 enum VoiceState : uint8_t { VOICE_IDLE, VOICE_STREAMING, VOICE_ENDING, VOICE_CANCELLING };
 
@@ -27,6 +27,7 @@ struct Dir {
 static std::atomic<bool> s_active{false};
 static std::atomic<bool> s_drop{false};
 static std::atomic<uint8_t> s_voice{VOICE_IDLE};
+static std::atomic<bool> s_stream{false};
 static std::atomic<uint32_t> s_voice_id{0};
 static uint32_t s_voice_started_ms;
 static uint32_t s_fail_count, s_fail_window_ms, s_lockout_until_ms;
@@ -278,6 +279,30 @@ void voice_finish(bool cancel)
     s_voice = cancel ? VOICE_CANCELLING : VOICE_ENDING;
 }
 
+// Hands-free: while linked and enabled, the mic runs continuously and goes to the Mac, which listens
+// for "Hey Sabrina" locally. Push-to-talk (voice_begin) is not used in this mode.
+static bool pump_stream(Session &s)
+{
+    Config c = config_snapshot();
+    bool want = c.handsfree && c.mic && s_voice == VOICE_IDLE;
+    if (want && !s_stream) {
+        if (!mic_start()) return true;
+        s_stream = true;
+        ui_post(UI_CMD_NET_CHANGED);
+    } else if (!want && s_stream) {
+        mic_stop();
+        s_stream = false;
+        ui_post(UI_CMD_NET_CHANGED);
+        return true;
+    }
+    if (!s_stream) return true;
+    static uint8_t buf[1280];
+    size_t n;
+    while ((n = mic_read(buf, sizeof(buf), 0)) > 0)
+        if (!s.send(KIND_STREAM, buf, n)) return false;
+    return true;
+}
+
 static bool pump_voice(Session &s)
 {
     static uint8_t buf[1280];  // 40 ms per frame
@@ -374,7 +399,7 @@ static void run_session(WiFiClient &client, WiFiServer &server)
         }
         String msg;
         while (ok && outbox_take(&msg)) ok = s->send_json(msg);
-        ok = ok && pump_voice(*s);
+        ok = ok && pump_voice(*s) && pump_stream(*s);
         if (millis() - last_status > STATUS_EVERY_MS) {
             last_status = millis();
             ok = ok && s->send_json(status_json("status"));
@@ -383,11 +408,12 @@ static void run_session(WiFiClient &client, WiFiServer &server)
             why = "Mac went quiet for 8 s";
             break;
         }
-        delay(s_voice == VOICE_STREAMING ? 5 : 15);
+        delay(s_voice == VOICE_STREAMING || s_stream ? 5 : 15);
     }
-    if (s_voice != VOICE_IDLE) {
+    if (s_voice != VOICE_IDLE || s_stream) {
         mic_stop();
         s_voice = VOICE_IDLE;
+        s_stream = false;
     }
     if (s_drop) why = "dropped on purpose (pairing changed)";
     s_last_close = why;
@@ -432,3 +458,5 @@ bool link_active() { return s_active; }
 void link_drop() { s_drop = true; }
 
 const char *link_last_close() { return s_last_close; }
+
+bool link_streaming() { return s_stream; }
