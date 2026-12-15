@@ -6,6 +6,10 @@ Sabrina is a personal desk assistant built on a **Waveshare ESP32-S3-Knob-Touch-
 - **The Mac is her brain.** It turns your speech into text (Whisper, running locally), finds real web answers (Claude with web search), and runs and stops Claude Code sessions with approvals. It also speaks her replies in her own voice (Qwen3-TTS, running locally).
 - The device and the Mac talk over Wi-Fi through an encrypted, mutually authenticated link. USB is only needed for power, flashing and setup.
 
+## Hardware I used
+
+- **Waveshare ESP32-S3-Knob-Touch-LCD-1.8** (listed on Amazon as "Waveshare ESP32-S3 1.8inch Knob Display Development Board"): [buy on Amazon.ca](https://www.amazon.ca/dp/B0FDL4FJ13)
+
 ## Quick start
 
 ```sh
