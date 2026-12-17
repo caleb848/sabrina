@@ -41,6 +41,7 @@ If a permission is missing, Sabrina says so and her screen shows exactly where t
 ## VS Code and Claude Code
 
 - "Open my Sabrina project" opens the folder in VS Code.
+- Add your own spoken project names in `private/project_aliases.json` (git-ignored), for example `{"my site": "~/Projects/my-site"}`.
 - "Open VS Code and start a new Claude Code session":
   - Opens VS Code on the Sabrina project.
   - Starts a **Sabrina-managed** Claude Code session (Agent SDK).

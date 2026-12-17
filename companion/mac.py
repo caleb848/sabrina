@@ -17,6 +17,7 @@ See docs/MAC_AUTOMATION.md.
 """
 import asyncio
 import glob
+import json
 import os
 import re
 import subprocess
@@ -35,6 +36,13 @@ CODE_CLI = "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code
 PROJECT_ROOTS = [HOME / "Projects", HOME / "Documents" / "Claude Code" / "Experiments"]
 PROJECT_ALIASES = {"sabrina": HOME / "Projects" / "Sabrina",
                    "knob": HOME / "Projects" / "waveshare-smart-knob"}
+# Personal shortcuts ({"spoken name": "~/path"}) live in the git-ignored private/ folder.
+LOCAL_ALIASES = Path(__file__).resolve().parent.parent / "private" / "project_aliases.json"
+try:
+    PROJECT_ALIASES.update({str(k).lower(): Path(v).expanduser()
+                            for k, v in json.loads(LOCAL_ALIASES.read_text()).items()})
+except (OSError, ValueError, AttributeError):
+    pass
 
 
 class NeedsPermission(Exception):
